@@ -80,11 +80,37 @@ func (f *KnownAddr) InsertTextFromSymbol(entry, size uint64, fn *Function) {
 
 func (f *KnownAddr) insertTextEvidence(cur *Addr) {
 	cur.setSourceEvidence()
-	if f.cancelIfSectionTypeMismatch(cur, f.TextAddrSpace) {
-		if cur.Function.codeEvidence == nil {
-			cur.Function.codeEvidence = AddrSpace{}
+	fn := cur.Function
+	if fn != nil {
+		fn.textEvidenceChecked = true
+	}
+	accepted := f.cancelIfSectionTypeMismatch(cur, f.TextAddrSpace)
+	if fn == nil {
+		return
+	}
+	if !accepted {
+		// AddFuncIfNotExists may already have coalesced this range with a
+		// neighbor. Rebuild from accepted claims so no rejected bytes survive.
+		fn.omitBaseRange = true
+		fn.Ranges = nil
+		var valid []AddrPos
+		for a := range fn.codeEvidence.All {
+			valid = append(valid, *a.AddrPos)
 		}
-		cur.Function.codeEvidence.Insert(cur)
+		fn.MergeCodeRanges(valid)
+		return
+	}
+	if fn.codeEvidence == nil {
+		fn.codeEvidence = AddrSpace{}
+	}
+	fn.codeEvidence.Insert(cur)
+	if fn.omitBaseRange || cur.SourceType == AddrSourceDwarf {
+		for r := range fn.CodeRegions {
+			if r.Addr <= cur.Addr && cur.Addr+cur.Size <= r.Addr+r.Size {
+				return
+			}
+		}
+		fn.MergeCodeRanges([]AddrPos{*cur.AddrPos})
 	}
 }
 
@@ -126,6 +152,9 @@ func (f *KnownAddr) InsertSymbolFromDWARF(symbol *Symbol, p *Package) *Addr {
 func (f *KnownAddr) BuildSymbolCoverage() {
 	// SymbolCovHas binary-searches; the slice must be sorted.
 	f.SymbolCoverage = f.SymbolAddrSpace.ToDirtyCoverage()
+	f.SymbolCoverage = slices.DeleteFunc(f.SymbolCoverage, func(part *CoveragePart) bool {
+		return part.Pos.Size == 0
+	})
 	slices.SortFunc(f.SymbolCoverage, compareCoveragePart)
 	f.symbolPrefix = make([]int, len(f.SymbolCoverage))
 	longest := 0
@@ -181,7 +210,7 @@ func (f *KnownAddr) InsertDisasm(entry uint64, size uint64, fn *Function, source
 	// data object. String heuristics still reject overlapping symbols, where
 	// pointer-shaped metadata could otherwise be mistaken for string contents.
 	typ, ok := f.SymbolCovHas(entry, size)
-	exactAccess := cur.SourceType == AddrSourceStaticCopy || cur.SourceType == AddrSourceStaticRead
+	exactAccess := cur.SourceType == AddrSourceStaticCopy || cur.SourceType == AddrSourceStaticRead || cur.SourceType == AddrSourceStaticArray || cur.SourceType == AddrSourceJumpTable
 	if ok && (typ != AddrTypeData || !exactAccess) {
 		if typ != AddrTypeData {
 			slog.Debug(fmt.Sprintf("disasm addr %x size %x overlaps symbol of type %s, dropped", entry, size, typ))

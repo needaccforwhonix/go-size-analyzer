@@ -56,7 +56,7 @@ go install github.com/Zxilly/go-size-analyzer/cmd/gsa@latest
 gsa --web golang-compiled-binary
 ```
 
-将在 8080 端口启动一个 web 服务器，您可以在浏览器中查看结果。
+默认在 `http://127.0.0.1:8080` 启动 Web 服务器，仅限本机访问。如需远程访问，请添加 `--listen 0.0.0.0:8080`。
 
 或者您可以在浏览器中使用 WASM 版本：[GSA Treemap](https://gsa.zxilly.dev)
 
@@ -127,6 +127,16 @@ $ gsa docker-compose-linux-x86_64
 └─────────┴──────────────────────────────────────────────────┴────────┴───────────┘
 
 ```
+
+#### 批量生成报告
+
+```sh
+gsa --batch-dir reports --jobs 2 --batch-memory-mib 4096 --compact bin-linux bin-macos bin-windows.exe
+```
+
+指定 `--batch-dir` 后，每个文件单独生成一份报告，如 `reports/bin-linux.json`，可用 `-f` 选择其他格式。省略该参数时，传入两个路径仍会进入差异模式。输入文件名需互不重复。全部报告生成成功后才开始替换已有文件。
+
+默认同时分析两个文件，共享可用 CPU。内存预算默认采用 Go 内存限制，根据估算占用控制并发。单个超出预算的文件会独占分析队列，实际内存仍可能超过估计值。可用 `--jobs 1` 串行分析大文件。
 
 #### 差异模式
 
@@ -218,7 +228,7 @@ Svg output options
 
 Web interface options
   --web               use web interface to explore the details
-  --listen=":8080"    listen address
+  --listen="127.0.0.1:8080"    监听地址，使用 --listen 0.0.0.0:8080 允许远程访问
   --open              Open browser
   --update-cache      Update the cache file for the web UI
 
@@ -233,6 +243,10 @@ Imports analysis options
 > [!CAUTION]
 >
 > 该工具可以分析剥离 symbol 的二进制文件，但可能导致结果不准确。
+
+使用 Go 1.28 的 `-ldflags=-splitdwarf` 构建 Mach-O 文件时，把 `app.dSYM` 与 `app` 放在同一目录。
+命令行工具在分析和比较文件时会自动读取 UUID 和架构匹配的调试信息，只统计主文件的体积。
+使用 `--no-dwarf` 可跳过调试信息。
 
 ## TODO
 

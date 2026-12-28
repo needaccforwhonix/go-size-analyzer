@@ -1,13 +1,14 @@
 package knowninfo
 
 import (
-	"debug/dwarf"
 	"encoding/binary"
 	"log/slog"
+	"runtime"
 	"strings"
 
 	"github.com/ZxillyFork/gore"
 
+	dwarfutil "github.com/Zxilly/go-size-analyzer/internal/dwarf"
 	"github.com/Zxilly/go-size-analyzer/internal/entity"
 	"github.com/Zxilly/go-size-analyzer/internal/wrapper"
 )
@@ -17,7 +18,7 @@ import (
 func ptrSizeAndOrder(goarch string) (int, binary.ByteOrder) {
 	ptrSize := 8
 	switch goarch {
-	case "386", "arm", "armbe", "mips", "mipsle", "mips64p32", "mips64p32le":
+	case "386", "arm", "armbe", "mips", "mipsle", "mips64p32", "mips64p32le", gore.ArchWASM32:
 		ptrSize = 4
 	default:
 	}
@@ -40,11 +41,18 @@ type VersionFlag struct {
 }
 
 type KnownInfo struct {
-	Size      uint64
-	BuildInfo *gore.BuildInfo
-	Sects     *entity.Store
-	Deps      *Dependencies
-	KnownAddr *entity.KnownAddr
+	// WorkerLimit caps parallel work for one input in a batch. Zero uses
+	// the runtime's limit. Never change a process-wide setting per file.
+	WorkerLimit   int
+	preparedTypes *typeInput
+	mapTables     map[uint64]mapTableLayout
+	dictionaries  *dictionaryFacts
+	runtime       runtimeInfo
+	Size          uint64
+	BuildInfo     *gore.BuildInfo
+	Sects         *entity.Store
+	Deps          *Dependencies
+	KnownAddr     *entity.KnownAddr
 
 	GoStringSymbol *entity.AddrPos
 
@@ -57,9 +65,42 @@ type KnownInfo struct {
 	VersionFlag VersionFlag
 
 	HasDWARF           bool
-	dwarfKinds         map[dwarf.Type]int64
+	dwarfKinds         *dwarfutil.AnalysisEntries
+	interfaceSlots     map[uint64][]*entity.Package
+	interfaceSlotHeap  []uint64
+	interfaceTargets   []interfaceTarget
 	DwarfFailure       error
 	SkipSymbolMetadata bool
+}
+
+func (k *KnownInfo) workers(limit int) int {
+	if k.WorkerLimit > 0 {
+		limit = min(limit, k.WorkerLimit)
+	}
+	return min(runtime.GOMAXPROCS(0), limit)
+}
+
+// ReleaseAnalysisCaches ends the discovery phase. The file ledger uses
+// package claims, section mappings and recognized ranges, not the parsers
+// and indexes that produced them. Keep the caller's reader and wrapper live.
+func (k *KnownInfo) ReleaseAnalysisCaches() {
+	if k == nil {
+		return
+	}
+	if k.Deps != nil && k.Deps.Trie != nil {
+		k.Deps.ClearCaches()
+	}
+	k.interfaceSlots = nil
+	k.interfaceSlotHeap = nil
+	k.interfaceTargets = nil
+	k.Gore = nil
+	k.KnownAddr = nil
+	k.preparedTypes = nil
+	k.mapTables = nil
+	k.dictionaries = nil
+	k.dwarfKinds = nil
+	k.runtime.md = nil
+	k.runtime.mask = nil
 }
 
 func (k *KnownInfo) LoadGoreInfo(f *gore.GoFile, isWasm bool) error {
@@ -74,6 +115,7 @@ func (k *KnownInfo) LoadGoreInfo(f *gore.GoFile, isWasm bool) error {
 
 	slog.Info("Loading meta info...")
 	k.PClnTabAddr = f.GetPCLNTableAddr()
+	k.loadRuntimeData()
 	slog.Info("Loaded meta info")
 
 	return nil
@@ -111,9 +153,9 @@ func (k *KnownInfo) isMainModulePackage(pkgName string) bool {
 	return pkgName == mainPath || strings.HasPrefix(pkgName, mainPath+"/")
 }
 
-func (k *KnownInfo) convertAddr(addr uint64) uint64 {
+func (k *KnownInfo) convertAddr(addr, slot uint64) uint64 {
 	if w, ok := k.Wrapper.(*wrapper.MachoWrapper); ok {
-		return w.SlidePointer(addr)
+		return w.SlidePointerAt(addr, slot)
 	}
 	return addr
 }

@@ -120,7 +120,7 @@ func TestFunctionDiffIdentityCollisionsAreExplicit(t *testing.T) {
 		if legacy {
 			x.FullName, y.FullName = "", ""
 		}
-		d := newDiffResult(functionReport(b), functionReport(x, y))
+		d := newDiffResult(functionReport(y), functionReport(x, y))
 		assert.Empty(t, d.Functions, "collisions must not become false additions")
 		assert.Contains(t, diagnosticCodes(d.Diagnostics), "function_identity_collision")
 	}
@@ -131,6 +131,113 @@ func TestFunctionDiffIdentityCollisionsAreExplicit(t *testing.T) {
 	d := newDiffResult(functionReport(b, c), functionReport(a))
 	assert.Empty(t, d.Functions)
 	assert.Contains(t, diagnosticCodes(d.Diagnostics), "function_identity_collision")
+}
+
+func TestLegacyFunctionCollisionAcrossSchemas(t *testing.T) {
+	a, b := measured("g", 10, 0, 0), measured("g", 20, 0, 0)
+	a.FullName, b.FullName = "", ""
+	legacy := functionReport(a, b)
+	a.FullName, b.FullName = "p.g[int]", "p.g[string]"
+	current := functionReport(a, b)
+	for _, pair := range [][2]*commonResult{{current, legacy}, {legacy, current}} {
+		changes, notes := processFunctions(pair[0], pair[1])
+		require.Empty(t, changes)
+		require.Contains(t, diagnosticCodes(notes), "function_identity_collision")
+	}
+
+	// Exact matches remain comparable even alongside a legacy collision.
+	oldA, unnamed := a, b
+	oldA.CodeSize, unnamed.FullName = u64(8), ""
+	changes, notes := processFunctions(current, functionReport(unnamed, unnamed, oldA))
+	require.Len(t, changes, 1)
+	require.Equal(t, a.FullName, changes[0].FullName)
+	require.Equal(t, changeTypeChange, changes[0].ChangeType)
+	require.Equal(t, int64(2), changes[0].CodeSize.Delta)
+	require.Contains(t, diagnosticCodes(notes), "function_identity_collision")
+}
+
+func TestFunctionCollisionWithUnmatchedFullName(t *testing.T) {
+	legacy, a, b := measured("g", 8, 0, 0), measured("g", 10, 0, 0), measured("g", 20, 0, 0)
+	legacy.FullName, a.FullName, b.FullName = "", "p.g[int]", "p.g[string]"
+	single := functionReport(legacy)
+	fullCollision := functionReport(a, a, b)
+	legacyCollision := functionReport(legacy, legacy, b)
+	empty := functionReport()
+	for _, tc := range []struct {
+		name      string
+		old, next *commonResult
+		want      changeType
+		delta     int64
+	}{
+		{"ambiguous addition", single, fullCollision, "", 0},
+		{"ambiguous removal", fullCollision, single, "", 0},
+		{"legacy already matched", single, functionReport(legacy, a, a, b), changeTypeAdd, 20},
+		{"known removal", legacyCollision, empty, changeTypeRemove, -20},
+		{"known addition", empty, legacyCollision, changeTypeAdd, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changes, notes := processFunctions(tc.next, tc.old)
+			require.Contains(t, diagnosticCodes(notes), "function_identity_collision")
+			if tc.want == "" {
+				require.Empty(t, changes)
+				return
+			}
+			require.Len(t, changes, 1)
+			require.Equal(t, b.FullName, changes[0].FullName)
+			require.Equal(t, tc.want, changes[0].ChangeType)
+			require.Equal(t, tc.delta, changes[0].CodeSize.Delta)
+		})
+	}
+}
+
+func TestFunctionCollisionKeepsDistinctFullNameChanges(t *testing.T) {
+	a := measured("Read", 8, 0, 0)
+	a.Type, a.Receiver, a.FullName = "method", "Box", "p.Box[int].Read"
+	legacy, distinct := a, a
+	legacy.FullName = ""
+	distinct.FullName = "p.Box[string].Read"
+	for _, collision := range []commonFunction{a, legacy} {
+		ambiguous := functionReport(collision, collision)
+		other := functionReport(legacy, distinct)
+		for _, tc := range []struct {
+			old, next *commonResult
+			want      changeType
+		}{{ambiguous, other, changeTypeAdd}, {other, ambiguous, changeTypeRemove}} {
+			d := newDiffResult(tc.next, tc.old)
+			if collision.FullName == "" {
+				require.Empty(t, d.Functions)
+			} else {
+				require.Len(t, d.Functions, 1)
+				require.Equal(t, distinct.FullName, d.Functions[0].FullName)
+				require.Equal(t, tc.want, d.Functions[0].ChangeType)
+			}
+			require.Contains(t, diagnosticCodes(d.Diagnostics), "function_identity_collision")
+		}
+	}
+	for _, candidates := range [][]commonFunction{{legacy, legacy}, {a, distinct}} {
+		_, notes := processFunctions(functionReport(candidates...), functionReport(legacy))
+		require.Len(t, notes, 1)
+		require.Equal(t, "function_identity_collision", notes[0].Code)
+		require.Equal(t, "Box.Read", notes[0].Identity)
+	}
+}
+
+func TestFunctionDiffUnscannedReferencesAreUnavailable(t *testing.T) {
+	unknown := measured("f", 8, 1, 0)
+	unknown.ReferencedBytes = nil
+	for _, n := range []uint64{0, 16} {
+		known := measured("f", 8, 1, n)
+		for _, pair := range [][2]commonFunction{{known, unknown}, {unknown, known}} {
+			changes, notes := processFunctions(functionReport(pair[0]), functionReport(pair[1]))
+			require.Empty(t, changes)
+			require.Len(t, notes, 1)
+			require.Equal(t, "function_metric_unavailable", notes[0].Code)
+			require.Contains(t, notes[0].Message, "referenced_bytes")
+		}
+	}
+	changes, _ := processFunctions(functionReport(measured("f", 8, 1, 16)), functionReport(measured("f", 8, 1, 0)))
+	require.Len(t, changes, 1)
+	require.Equal(t, &byteChange{To: 16, Delta: 16}, changes[0].ReferencedBytes)
 }
 
 func TestFunctionDiffCollisionPreservesDistinctFullNameMatch(t *testing.T) {

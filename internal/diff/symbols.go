@@ -18,68 +18,87 @@ type diffSymbol struct {
 
 type symbolKey struct{ name, typ string }
 
-type symbolInventory struct {
-	symbols  []commonSymbol
-	complete bool
-}
+type symbolInventory = packageInventory[commonSymbol]
 
 func symbolInventories(r *commonResult) (map[string]symbolInventory, bool) {
-	out := map[string]symbolInventory{}
-	complete := r.Packages != nil
-	var visit func(map[string]commonPackage)
-	visit = func(packages map[string]commonPackage) {
-		for key, pkg := range packages {
-			name := pkg.Name
-			if name == "" {
-				name = key
-			}
-			item := symbolInventory{complete: pkg.Symbols != nil && pkg.SubPackages != nil}
-			if pkg.Symbols != nil {
-				item.symbols = append(item.symbols, (*pkg.Symbols)...)
-				for _, symbol := range item.symbols {
-					if symbol.Name == "" || symbol.Type == "" {
-						item.complete = false
-					}
-				}
-			}
-			if previous, exists := out[name]; exists {
-				item.symbols = append(item.symbols, previous.symbols...)
-				item.complete = false
-			}
-			out[name] = item
-			complete = complete && item.complete
-			visit(pkg.SubPackages)
+	return collectPackageInventories(r, func(pkg commonPackage) ([]commonSymbol, bool) {
+		if pkg.Symbols == nil {
+			return nil, false
 		}
-	}
-	visit(r.Packages)
-	return out, complete
+		symbols := slices.Clone(*pkg.Symbols)
+		ok := true
+		for _, symbol := range symbols {
+			if symbol.Name == "" || symbol.Type == "" {
+				ok = false
+			}
+		}
+		return symbols, ok
+	})
 }
 
 // DWARF and the native symbol table can expose the same declaration twice.
-// Deduplicate only identical, known ranges inside one report. Addresses never
-// participate in matching between builds; different ranges remain ambiguous.
+// Resolve placeholders before deduplicating identical ranges within one report.
+// Addresses never participate in matching between builds.
 func indexSymbols(symbols []commonSymbol) map[symbolKey][]commonSymbol {
 	index := map[symbolKey][]commonSymbol{}
-	type knownRange struct {
-		symbolKey
-		addr, size uint64
-	}
-	seen := map[knownRange]bool{}
 	for _, s := range symbols {
 		if s.Name == "" || s.Type == "" {
 			continue
 		}
 		key := symbolKey{name: s.Name, typ: s.Type}
-		if s.Addr != nil && s.Size != nil {
-			r := knownRange{symbolKey: key, addr: *s.Addr, size: *s.Size}
-			if seen[r] {
-				continue
-			}
-			seen[r] = true
-		}
 		index[key] = append(index[key], s)
 	}
+	for key, group := range index {
+		if len(group) < 2 {
+			continue
+		}
+		hasPositiveSize := false
+		measuredAt := map[uint64]uint64{}
+		for _, s := range group {
+			size := s.reportedSize()
+			if size == nil {
+				continue
+			}
+			hasPositiveSize = hasPositiveSize || *size > 0
+			if s.Addr != nil {
+				measuredAt[*s.Addr] = max(measuredAt[*s.Addr], *size)
+			}
+		}
+		type knownRange struct{ addr, size uint64 }
+		seen := map[knownRange]bool{}
+		index[key] = slices.DeleteFunc(group, func(s commonSymbol) bool {
+			if s.Boundary == "address" && hasPositiveSize {
+				return true
+			}
+			if s.Addr == nil {
+				return false
+			}
+			// A measured zero still supersedes a placeholder at this address.
+			size, measured := measuredAt[*s.Addr]
+			if s.Boundary == "address" && measured {
+				return true
+			}
+			if s.Size == nil {
+				return false
+			}
+			// Legacy reports lack boundary information. Require an exact address.
+			if s.Boundary == "" && *s.Size == 0 && size > 0 {
+				return true
+			}
+			r := knownRange{*s.Addr, *s.Size}
+			duplicate := seen[r]
+			seen[r] = true
+			return duplicate
+		})
+	}
 	return index
+}
+
+func (s commonSymbol) reportedSize() *uint64 {
+	if s.Boundary == "address" {
+		return nil
+	}
+	return s.Size
 }
 
 func processSymbols(next, old *commonResult) ([]diffSymbol, []diagnostic) {
@@ -107,7 +126,7 @@ func processSymbols(next, old *commonResult) ([]diffSymbol, []diagnostic) {
 		if !hasOld {
 			o.complete = oldComplete
 		}
-		newIndex, oldIndex := indexSymbols(n.symbols), indexSymbols(o.symbols)
+		newIndex, oldIndex := indexSymbols(n.items), indexSymbols(o.items)
 		keys := map[symbolKey]bool{}
 		for key := range newIndex {
 			keys[key] = true
@@ -130,12 +149,12 @@ func processSymbols(next, old *commonResult) ([]diffSymbol, []diagnostic) {
 			var before, after *uint64
 			status := changeTypeChange
 			if len(a) == 1 {
-				before = a[0].Size
+				before = a[0].reportedSize()
 			} else {
 				status = changeTypeAdd
 			}
 			if len(b) == 1 {
-				after = b[0].Size
+				after = b[0].reportedSize()
 			} else {
 				status = changeTypeRemove
 			}

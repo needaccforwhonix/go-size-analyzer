@@ -3,8 +3,8 @@ package wrapper
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"debug/dwarf"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,9 +12,11 @@ import (
 	"log/slog"
 	"math"
 	"runtime/debug"
-	"slices"
 	"strings"
 
+	"github.com/ZxillyFork/gore"
+	"github.com/ZxillyFork/gosym"
+	"github.com/eliben/watgo"
 	"github.com/eliben/watgo/wasmir"
 
 	"github.com/Zxilly/go-size-analyzer/internal/entity"
@@ -26,6 +28,8 @@ type WasmWrapper struct {
 	sections       map[string]wasmSection
 	functionSizes  []uint64
 	functionRanges []entity.FileRange
+	wasm32Indices  map[uint64]uint64
+	zeroBased      bool
 	fileMappings   []entity.FileMapping
 	mappingsDirty  bool
 	fileMetadata   []entity.FileRange
@@ -43,20 +47,54 @@ var _ RawFileWrapper = (*WasmWrapper)(nil)
 
 const funcValueOffset = 0x1000
 
-func (w *WasmWrapper) GetFunctionSize(idx uint64, meq125 bool) uint64 {
-	// Go 1.25+ stores PC_F directly in pclntab, older versions store full PC (PC_F << 16)
-	if !meq125 {
-		idx = idx >> 16
+// IndexFunctions maps Go PCs to code bodies before package filtering.
+func (w *WasmWrapper) IndexFunctions(arch string, funcs []gosym.Func) error {
+	w.wasm32Indices = nil
+	w.zeroBased = false
+	if arch != gore.ArchWASM32 {
+		// Go 1.28 removed the 0x1000 bias from GOARCH=wasm indices.
+		w.zeroBased = len(funcs) > 0 && funcs[0].Entry == 0
+		return nil
 	}
-	// malformed pclntab entry
-	if idx < funcValueOffset {
-		return 0
+	// wasm32 uses nonuniform logical PCs. The Go linker emits both tables
+	// in text order, including go:buildid but excluding imports.
+	if len(funcs) != len(w.functionRanges) {
+		return fmt.Errorf("wasm32: %d pclntab entries for %d code bodies", len(funcs), len(w.functionRanges))
 	}
-	idx -= funcValueOffset
-	if idx >= uint64(len(w.functionSizes)) {
-		return 0
+	indices := make(map[uint64]uint64, len(funcs))
+	var previous uint64
+	for i := range funcs {
+		pc := funcs[i].Entry
+		if i > 0 && pc <= previous {
+			return fmt.Errorf("wasm32: unordered pclntab entry at index %d", i)
+		}
+		indices[pc] = uint64(i)
+		previous = pc
 	}
+	w.wasm32Indices = indices
+	return nil
+}
 
+func (w *WasmWrapper) functionIndex(pc uint64, modern bool) (uint64, bool) {
+	if w.wasm32Indices != nil {
+		index, ok := w.wasm32Indices[pc]
+		return index, ok
+	}
+	if w.zeroBased {
+		return pc, true
+	}
+	// GOARCH=wasm stores PC_F directly since Go 1.25 and PC_F << 16 before it.
+	if !modern {
+		pc >>= 16
+	}
+	return pc - funcValueOffset, pc >= funcValueOffset
+}
+
+func (w *WasmWrapper) GetFunctionSize(pc uint64, modern bool) uint64 {
+	idx, ok := w.functionIndex(pc, modern)
+	if !ok || idx >= uint64(len(w.functionSizes)) {
+		return 0
+	}
 	return w.functionSizes[idx]
 }
 
@@ -146,10 +184,20 @@ func (w *WasmWrapper) LoadRaw(reader io.ReaderAt, size uint64) error {
 	w.sections = make(map[string]wasmSection)
 	w.functionSizes = nil
 	w.functionRanges = nil
+	w.wasm32Indices = nil
+	w.zeroBased = false
 	w.fileMappings = nil
 	w.mappingsDirty = false
 	w.fileMetadata = nil
 	var names sectionNames
+	var seen [12]bool
+	// GoRE normally supplies the decoded globals, including imported
+	// slots. Standalone layout reads decode only import/global sections.
+	var globals []wasmir.Global
+	if w.module != nil {
+		globals = w.module.Globals
+	}
+	globalSections := header
 	offset := uint64(len(header))
 	for offset < size {
 		sectionOffset := offset
@@ -169,6 +217,12 @@ func (w *WasmWrapper) LoadRaw(reader io.ReaderAt, size uint64) error {
 		}
 
 		name := wasmSectionName(sectionID)
+		if sectionID == 6 || sectionID == 10 || sectionID == 11 {
+			if seen[sectionID] {
+				return fmt.Errorf("duplicate WebAssembly %s section", name)
+			}
+			seen[sectionID] = true
+		}
 		w.fileMetadata = append(w.fileMetadata, entity.FileRange{Offset: sectionOffset, Size: offset - sectionOffset})
 		limited := &io.LimitedReader{R: r, N: int64(payloadSize)}
 		sectionReader := bufio.NewReader(limited)
@@ -179,10 +233,27 @@ func (w *WasmWrapper) LoadRaw(reader io.ReaderAt, size uint64) error {
 				consumed := uint64(payloadSize) - uint64(limited.N) - uint64(sectionReader.Buffered())
 				w.fileMetadata = append(w.fileMetadata, entity.FileRange{Offset: offset, Size: consumed})
 			}
+		case 2, 6:
+			if w.module == nil {
+				payload, readErr := io.ReadAll(sectionReader)
+				if readErr != nil {
+					return readErr
+				}
+				globalSections = append(globalSections, sectionID)
+				globalSections = binary.AppendUvarint(globalSections, uint64(payloadSize))
+				globalSections = append(globalSections, payload...)
+				if sectionID == 6 {
+					module, decodeErr := watgo.DecodeWASM(globalSections)
+					if decodeErr != nil {
+						return decodeErr
+					}
+					globals = module.Globals
+				}
+			}
 		case 10:
 			w.functionSizes, w.functionRanges, err = w.readCodeLayout(sectionReader, offset)
 		case 11:
-			err = w.readDataLayout(sectionReader, offset)
+			err = w.readDataLayout(sectionReader, offset, globals)
 		default:
 		}
 		if err != nil {
@@ -208,12 +279,15 @@ func (w *WasmWrapper) LoadRaw(reader io.ReaderAt, size uint64) error {
 	return nil
 }
 
-func (*WasmWrapper) Text() (textStart uint64, text []byte, err error) {
+func (*WasmWrapper) Text(_ uint64) (textStart uint64, text []byte, err error) {
 	return textStart, nil, errors.New("text section not supported")
 }
 
-func (*WasmWrapper) GoArch() string {
-	return "wasm"
+func (w *WasmWrapper) GoArch() string {
+	if w.wasm32Indices != nil {
+		return gore.ArchWASM32
+	}
+	return gore.ArchWASM
 }
 
 func (w *WasmWrapper) ReadAddr(addr, size uint64) ([]byte, error) {
@@ -253,53 +327,48 @@ func (*WasmWrapper) DWARF() (*dwarf.Data, error) {
 	return nil, errors.New("dwarf section not supported")
 }
 
-// mergeIntervals merges a pre-sorted slice of [start, end) intervals,
-// combining any that overlap or are adjacent.
-func mergeIntervals(raw [][2]uint64) [][2]uint64 {
-	merged := make([][2]uint64, 0, len(raw))
-	for _, r := range raw {
-		if len(merged) > 0 && r[0] <= merged[len(merged)-1][1] {
-			if r[1] > merged[len(merged)-1][1] {
-				merged[len(merged)-1][1] = r[1]
-			}
-		} else {
-			merged = append(merged, r)
-		}
-	}
-	return merged
-}
-
-// dataSegmentRanges returns the sorted, merged virtual-address intervals
+// wasmDataSegmentRanges returns the sorted, merged virtual-address intervals
 // [start, end) covered by active (non-passive) DataSegments. These are the
 // ranges in linear memory that have actual file-backed bytes.
-func (w *WasmWrapper) wasmDataSegmentRanges() [][2]uint64 {
-	type interval = [2]uint64
-	raw := make([]interval, 0, len(w.module.Data))
+func (w *WasmWrapper) wasmDataSegmentRanges() []addrInterval {
+	if len(w.fileMappings) != 0 {
+		raw := make([]addrInterval, 0, len(w.fileMappings))
+		for _, m := range w.FileAddressMappings() {
+			raw = append(raw, addrInterval{start: m.Addr, end: m.Addr + m.Size})
+		}
+		return mergeAddrIntervals(raw)
+	}
+	if w.module == nil {
+		return nil
+	}
+	raw := make([]addrInterval, 0, len(w.module.Data))
 	for i := range w.module.Data {
 		d := &w.module.Data[i]
 		if d.Mode != wasmir.DataSegmentModeActive || d.MemoryIndex != 0 {
 			continue
 		}
-		if len(d.OffsetExpr) == 0 || d.OffsetExpr[0].Kind != wasmir.InstrI32Const {
-			continue // only i32.const offsets are used by Go-compiled Wasm
+		off := d.OffsetI64
+		if len(d.OffsetExpr) > 0 {
+			var err error
+			off, err = wasmOffset(d.OffsetExpr, w.module.Globals)
+			if err != nil {
+				continue
+			}
 		}
-		off := d.OffsetExpr[0].I32Const
 		if off < 0 {
 			continue
 		}
 		start := uint64(off)
 		end := start + uint64(len(d.Init))
 		if end > start {
-			raw = append(raw, interval{start, end})
+			raw = append(raw, addrInterval{start: start, end: end})
 		}
 	}
-	slices.SortFunc(raw, func(a, b interval) int { return cmp.Compare(a[0], b[0]) })
-	return mergeIntervals(raw)
+	return mergeAddrIntervals(raw)
 }
 
-func wasmMergedSymbolRanges(symbols entity.AddrSpace, typ entity.AddrType) [][2]uint64 {
-	type interval = [2]uint64
-	raw := make([]interval, 0, len(symbols))
+func wasmMergedSymbolRanges(symbols entity.AddrSpace, typ entity.AddrType) []addrInterval {
+	raw := make([]addrInterval, 0, len(symbols))
 	for _, addr := range symbols {
 		if addr.Type != typ || addr.Size == 0 {
 			continue
@@ -311,11 +380,9 @@ func wasmMergedSymbolRanges(symbols entity.AddrSpace, typ entity.AddrType) [][2]
 			end = ^uint64(0)
 		}
 
-		raw = append(raw, interval{start, end})
+		raw = append(raw, addrInterval{start: start, end: end})
 	}
-
-	slices.SortFunc(raw, func(a, b interval) int { return cmp.Compare(a[0], b[0]) })
-	return mergeIntervals(raw)
+	return mergeAddrIntervals(raw)
 }
 
 // ComputeDataSectUsed returns the number of file-backed bytes in the Wasm
@@ -333,33 +400,7 @@ func (w *WasmWrapper) ComputeDataSectUsed(symbols entity.AddrSpace) uint64 {
 		return 0
 	}
 
-	total := uint64(0)
-	symIdx := 0
-	segIdx := 0
-
-	for symIdx < len(symbolRanges) && segIdx < len(segmentRanges) {
-		sym := symbolRanges[symIdx]
-		seg := segmentRanges[segIdx]
-
-		switch {
-		case sym[1] <= seg[0]:
-			symIdx++
-		case seg[1] <= sym[0]:
-			segIdx++
-		default:
-			lo := max(sym[0], seg[0])
-			hi := min(sym[1], seg[1])
-			if lo < hi {
-				total += hi - lo
-			}
-			if sym[1] <= seg[1] {
-				symIdx++
-			} else {
-				segIdx++
-			}
-		}
-	}
-	return total
+	return intersectAddrIntervalsSize(symbolRanges, segmentRanges)
 }
 
 func (w *WasmWrapper) GetSections(codeSectUsed, dataSectUsed uint64) []*entity.Section {

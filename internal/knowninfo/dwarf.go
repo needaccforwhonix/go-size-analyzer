@@ -31,7 +31,7 @@ func safeGetEntryVal[T any](entry *dwarf.Entry, attr dwarf.Attr, name string, qu
 // Go emits a single DW_OP_addr for global variables. Delve's general
 // expression interpreter decodes that operand as little-endian, regardless
 // of DwarfRegisters.ByteOrder, so read this common case directly.
-func staticVariableAddress(insts []byte, ptrSize int, order binary.ByteOrder) (uint64, error) {
+func staticVariableAddress(insts []byte, ptrSize int, order binary.ByteOrder) (address uint64, err error) {
 	if len(insts) == 1+ptrSize && insts[0] == byte(op.DW_OP_addr) {
 		switch ptrSize {
 		case 4:
@@ -43,6 +43,12 @@ func staticVariableAddress(insts []byte, ptrSize int, order binary.ByteOrder) (u
 	if order != binary.LittleEndian {
 		return 0, errors.New("unsupported big-endian DWARF location expression")
 	}
+	// Delve can panic on malformed expressions such as division by zero.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid DWARF location expression: %v", r)
+		}
+	}()
 	addr, _, err := op.ExecuteStackProgram(op.DwarfRegisters{ByteOrder: order}, insts, ptrSize, nil)
 	return uint64(addr), err
 }
@@ -73,14 +79,23 @@ func (k *KnownInfo) AddDwarfVariable(entry *dwarf.Entry, d *dwarf.Data, pkg *ent
 		return
 	}
 
-	contents, typSize, err := dwarfutil.SizeForDWARFVar(d, entry, addr, dwarfutil.MemoryReader{
-		Read: k.Wrapper.ReadAddr, ByteOrder: order, Limit: k.Size, Resolve: k.convertAddr, Kinds: k.dwarfKinds, Valid: k.Sects.IsData,
-	})
+	memory := dwarfutil.MemoryReader{
+		Read: k.Wrapper.ReadAddr, ByteOrder: order, Limit: k.Size, ResolveAt: k.ResolveDataPointer, Analysis: k.dwarfKinds, Valid: k.Sects.IsData,
+	}
+	if k.dwarfKinds != nil {
+		memory.Kinds = k.dwarfKinds.Kinds
+	}
+	if isGo {
+		memory.InterfaceWord = ptrSize
+	}
+	contents, typSize, err := dwarfutil.SizeForDWARFVar(d, entry, addr, memory)
 	if err != nil {
 		if isGo {
 			slog.Warn(fmt.Sprintf("Failed to load DWARF var %s: %v", dwarfutil.EntryPrettyPrint(entry), err))
 		}
-		return
+		if typSize == 0 {
+			return
+		}
 	}
 
 	entryName, ok := safeGetEntryVal[string](entry, dwarf.AttrName, "variable name", !isGo)
@@ -101,6 +116,12 @@ func (k *KnownInfo) AddDwarfVariable(entry *dwarf.Entry, d *dwarf.Data, pkg *ent
 
 	if len(contents) > 0 {
 		for _, content := range contents {
+			if content.InterfaceSlot {
+				if k.Sects.IsData(content.Addr, content.Size) {
+					k.recordInterfaceSlot(content.Addr, pkg)
+				}
+				continue
+			}
 			if content.Size == 0 {
 				slog.Debug(fmt.Sprintf("zero size for %s", entryName))
 				continue
@@ -113,7 +134,7 @@ func (k *KnownInfo) AddDwarfVariable(entry *dwarf.Entry, d *dwarf.Data, pkg *ent
 
 			valueName := utils.Deduplicate(fmt.Sprintf("%s.%s", entryName, content.Name))
 
-			symbol = entity.NewSymbol(valueName, k.convertAddr(content.Addr), content.Size, entity.AddrTypeData)
+			symbol = entity.NewSymbol(valueName, content.Addr, content.Size, entity.AddrTypeData)
 			symbol.Role = "reference"
 
 			ap = k.KnownAddr.InsertSymbolFromDWARF(symbol, pkg)
@@ -155,18 +176,34 @@ func (k *KnownInfo) AddDwarfSubProgram(
 	}
 
 	// Functions may be split across non-contiguous ranges (PGO, inlining).
-	addr := ranges[0][0]
+	// Check all entries for reversed/overflowing ranges first, skipping empty entries.
+	valid := make([][2]uint64, 0, len(ranges))
 	var size uint64
 	for _, r := range ranges {
 		if r[1] < r[0] {
 			return fmt.Errorf("DWARF function %q has reversed range [%#x, %#x)", subEntryName, r[0], r[1])
+		}
+		if r[0] == r[1] {
+			continue
 		}
 		length := r[1] - r[0]
 		if length > ^uint64(0)-size {
 			return fmt.Errorf("DWARF function %q range size overflow", subEntryName)
 		}
 		size += length
+		valid = append(valid, r)
 	}
+	if len(valid) == 0 {
+		return nil
+	}
+
+	// Validate every non-empty fragment against text sections before publishing evidence.
+	for _, r := range valid {
+		if k.Sects == nil || !k.Sects.IsText(r[0], r[1]-r[0]) {
+			return nil
+		}
+	}
+	addr := valid[0][0]
 
 	typ := entity.FuncTypeFunction
 	receiverName := ""
@@ -189,8 +226,8 @@ func (k *KnownInfo) AddDwarfSubProgram(
 		Receiver: receiverName,
 		PclnSize: entity.NewEmptyPclnSymbolSize(),
 	}
-	if len(ranges) > 1 {
-		for _, r := range ranges {
+	if len(valid) > 1 {
+		for _, r := range valid {
 			fn.Ranges = append(fn.Ranges, entity.AddrPos{Addr: r[0], Size: r[1] - r[0], Type: entity.AddrTypeText})
 		}
 	}
@@ -204,7 +241,7 @@ func (k *KnownInfo) AddDwarfSubProgram(
 			return nil
 		}
 	}
-	for _, r := range ranges {
+	for _, r := range valid {
 		k.KnownAddr.InsertTextFromDWARF(r[0], r[1]-r[0], fn)
 	}
 	return nil
@@ -295,7 +332,7 @@ func (k *KnownInfo) TryLoadDwarf() (bool, error) {
 		slog.Debug("Failed to load DWARF type kinds", "error", err)
 		return false, nil
 	}
-	k.dwarfKinds = entries.Kinds
+	k.dwarfKinds = entries
 	defer func() { k.dwarfKinds = nil }()
 
 	ptrSize, _ := ptrSizeAndOrder(k.Wrapper.GoArch())

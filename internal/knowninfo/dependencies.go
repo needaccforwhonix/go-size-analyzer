@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 
 	"github.com/ZxillyFork/gore"
 	"github.com/ZxillyFork/gosym"
@@ -18,6 +19,11 @@ import (
 // Dependencies a pseudo package for the whole binary
 type Dependencies struct {
 	k *KnownInfo
+	// A view of GoRE's existing bytes. PCLNTab rebuilds the full function
+	// table on every call, even when only one inline frame is needed.
+	pclnData []byte
+	// Keep GoRE's translated entry PCs in table order, including aliases.
+	pclnEntries []uint64
 
 	TopPkgs entity.PackageMap
 	Trie    *trie.PathTrie[*entity.Package]
@@ -120,6 +126,8 @@ func (m *Dependencies) FinishLoad(imports bool) {
 // ClearCaches releases per-package file and function caches.
 // Call after all analyzers that need FuncCount() have completed.
 func (m *Dependencies) ClearCaches() {
+	m.pclnData = nil
+	m.pclnEntries = nil
 	_ = m.Trie.Walk(func(_ string, value *entity.Package) error {
 		value.ClearCache()
 		return nil
@@ -178,6 +186,7 @@ func (m *Dependencies) AddFromPclntab(gp *gore.Package, typ entity.PackageType, 
 
 func (k *KnownInfo) LoadPackages(f *gore.GoFile, isWasm bool) error {
 	slog.Info("Loading packages...")
+	k.preparedTypes = nil
 
 	pkgs := NewDependencies(k)
 	k.Deps = pkgs
@@ -185,6 +194,31 @@ func (k *KnownInfo) LoadPackages(f *gore.GoFile, isWasm bool) error {
 	pclntab, err := f.PCLNTab()
 	if err != nil {
 		return err
+	}
+	if len(pclntab.Funcs) > 0 && pclntab.Funcs[0].LineTable != nil {
+		pkgs.pclnEntries = make([]uint64, len(pclntab.Funcs))
+		for i := range pclntab.Funcs {
+			pkgs.pclnEntries[i] = pclntab.Funcs[i].Entry
+		}
+		pkgs.pclnData = pclntab.Funcs[0].LineTable.Data
+	}
+	if w, ok := k.Wrapper.(*wrapper.WasmWrapper); ok {
+		if err := w.IndexFunctions(f.FileInfo.Arch, pclntab.Funcs); err != nil {
+			return err
+		}
+	}
+
+	// GoRE initializes its packages once from the in-memory PCLN table.
+	// Only type decoding reads sections here. Join before DWARF, symbols or
+	// other file reads and keep all attribution on the calling goroutine.
+	if !isWasm && len(pclntab.Funcs) >= 1024 && k.workers(2) > 1 {
+		var wg sync.WaitGroup
+		input := &typeInput{}
+		wg.Go(func() { *input = k.prepareTypeInput(f) })
+		defer func() {
+			wg.Wait()
+			k.preparedTypes = input
+		}()
 	}
 
 	self, err := f.GetPackages()

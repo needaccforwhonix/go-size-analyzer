@@ -14,9 +14,9 @@ import (
 
 // Validate all paths before creating even a temporary output. SameFile also
 // catches hard links and aliases with different spelling.
-func validateOutputs(specs []outputSpec) error {
+func validateOutputs(specs []outputSpec, paths ...string) error {
 	var inputs []os.FileInfo
-	for _, path := range []string{Options.Binary, Options.DiffTarget} {
+	for _, path := range paths {
 		if path == "" {
 			continue
 		}
@@ -65,15 +65,17 @@ func validateOutputs(specs []outputSpec) error {
 		} else if !os.IsNotExist(err) {
 			return err
 		} else {
-			// Resolve parent aliases even when the final file does not exist yet.
+			// Resolve existing parent aliases. A new batch directory has no
+			// files to alias, and absolute paths still detect duplicate names.
 			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-			if err != nil {
+			if err == nil {
+				path = filepath.Join(dir, filepath.Base(path))
+			} else if Options.BatchDir == "" || !os.IsNotExist(err) {
 				return err
 			}
-			path = filepath.Join(dir, filepath.Base(path))
 		}
 		key := path
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 			key = strings.ToLower(key)
 		}
 		if seen[key] {
@@ -86,12 +88,20 @@ func validateOutputs(specs []outputSpec) error {
 }
 
 func prepareOutputs(specs []outputSpec) error {
-	if err := validateOutputs(specs); err != nil {
+	if err := validateOutputs(specs, Options.Binary, Options.DiffTarget); err != nil {
 		return err
 	}
+	return openOutputs(specs)
+}
+
+func openOutputs(specs []outputSpec) error {
 	for i := range specs {
 		s := &specs[i]
 		if s.path == "" {
+			if s.writer == nil {
+				closeAll(specs)
+				return fmt.Errorf("output %d has no path or writer", i+1)
+			}
 			continue
 		}
 		f, err := os.CreateTemp(filepath.Dir(s.path), ".gsa-*")

@@ -2,10 +2,12 @@ package disasm
 
 import (
 	"debug/dwarf"
+	"encoding/hex"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Zxilly/go-size-analyzer/internal/entity"
 	"github.com/Zxilly/go-size-analyzer/internal/wrapper"
@@ -27,7 +29,7 @@ func (TestFileWrapper) DWARF() (*dwarf.Data, error) {
 	panic("not reachable")
 }
 
-func (t TestFileWrapper) Text() (textStart uint64, text []byte, err error) {
+func (t TestFileWrapper) Text(_ uint64) (textStart uint64, text []byte, err error) {
 	return t.textStart, t.text, t.textErr
 }
 
@@ -81,6 +83,31 @@ func TestExtractor_Extract(t *testing.T) {
 		result := extractor.Extract(0x180, 0x150)
 		assert.Nil(t, result)
 	})
+}
+
+func TestExtractSplitFunction(t *testing.T) {
+	loop, err := hex.DecodeString("48c7c1f4ffffffeb0348ffc14881f9330100007d154885c97c0d488d1500100000488b1ccaebe2ebe090c3")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name               string
+		code               []byte
+		complete, fragment int
+	}{
+		{"loop entries", loop, 1, 0},
+		{"local panic guard", boundsX86(t, boundsLEA+"8b0481", 0, 0x2000), 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := uint64(len(tc.code))
+			e := Extractor{
+				text: tc.code, textEnd: end, size: 1 << 16, goarch: "amd64",
+				runtimeCalls: boundsCalls,
+				dataCheck:    func(uint64, uint64) bool { return true },
+				extractor:    func([]byte, uint64) []PossibleStr { return nil },
+			}
+			require.Len(t, e.Extract(0, end), tc.complete)
+			require.Len(t, e.ExtractRegion(0, end, false), tc.fragment)
+		})
+	}
 }
 
 func TestExtractor_LoadAddrString(t *testing.T) {

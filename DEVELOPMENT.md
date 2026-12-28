@@ -14,7 +14,7 @@ The project has some build tags that can be used to build the project with diffe
 #### `embed`
 
 This tag is used to embed the static files in the binary. Without this tag, the static files will be downloaded
-from the `ui-v2` tag of the release.
+from the `ui-v3` tag of the release.
 
 #### `js` and `wasm`
 
@@ -30,6 +30,48 @@ Enables the `cpu` profiler to collect information for profile-guided optimizatio
 ##### `profiler`
 
 Activate all profilers while running integration tests.
+
+### Adding an analysis pass
+
+Each call to `internal.Analyze` loads one input, calls `pipeline.runPasses`
+in `internal/passes.go`, then builds a report in `internal/accounting.go`.
+Native and WebAssembly inputs share that order. Add a check at the point
+where its inputs are complete, before any consumer of its output.
+
+| Phase | Where to add work | State available |
+| --- | --- | --- |
+| Load | `loadPipeline` | Section map, version, packages and functions. Type decoding may overlap package loading. |
+| Symbols | `nativeSymbols` | Read DWARF when enabled. Even with symbol attribution off, find the Go string range for later validation. |
+| Metadata | `pipeline.metadata` | Complete type and PCLN ownership before reading static headers. A missing Go version skips only the affected pass. |
+| Instructions | `pipeline.instructions` | Select native extraction or Wasm strings. Run native table checks only after successful extraction. |
+| Attribution | `finishAttribution` | Resolve shared users and runtime records, finalize the package tree and release discovery caches. |
+| Accounting | `buildResult` | Map the finalized claims to file ranges. Keep definitions and references distinct. Report completed analyzers and unavailable inputs. |
+
+For an instruction check, place the call in `nativeScan.run` or one of its
+groups in `internal/disasm/native.go`. A scan owns one code region. Pass
+intermediate results directly to the next check. Compressed keys need the
+original substring candidates, and slice deduplication needs header addresses
+even after an array has been resolved to its backing storage. Keep the shared
+`Extractor` read-only. Validate new evidence in `nativeReferenceConsumer`
+in `internal/knowninfo/disasm.go` before recording it on the caller goroutine.
+
+Use `k.workers(limit)` for per-input parallelism. Keep a serial path and bound
+both in-flight batches and worker-local caches. Apply order-sensitive results
+in source order, as in `decodePclnEntries`. When completion order can vary,
+resolve conflicting evidence and capacity limits deterministically. Join workers
+on errors before releasing their reader. Shared descriptor checks can use
+`validDescriptorRange` and `decodeAndLink` in `internal/disasm`. Each check
+still defines its own candidate filter, proof budget and indirect-branch policy.
+
+Run the focused tests for pass options, candidate ordering, attribution and
+serial versus concurrent results. Include a rejection case for a new check.
+
+```sh
+go test -race -run 'Test(AnalyzePassOptions|MetadataPassOutcome|ParallelAnalyzeNative|Native)' ./internal ./internal/disasm ./internal/knowninfo
+```
+
+Measure the CLI separately from extraction benchmarks, which do not include
+reporting or the entire worker pipeline.
 
 ### Tests
 

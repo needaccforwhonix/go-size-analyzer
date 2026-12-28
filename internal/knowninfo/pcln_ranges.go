@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/Zxilly/go-size-analyzer/internal/entity"
 )
@@ -18,15 +21,19 @@ type pclnSpans struct {
 	order                                              binary.ByteOrder
 	base, ptr, field, header, names, pcs, funcs, count uint64
 	version                                            int
-	pcSizes                                            map[uint32]uint64
-	pcMax                                              map[uint32]int64
+	programs                                           map[uint32]pcProgram
+}
+
+type pcProgram struct {
+	size    uint64
+	maximum int64
 }
 
 func newPclnSpans(data []byte, base uint64) (*pclnSpans, error) {
 	if len(data) < 16 {
 		return nil, errors.New("short pclntab header")
 	}
-	p := &pclnSpans{data: data, base: base, ptr: uint64(data[7]), order: binary.LittleEndian, pcSizes: map[uint32]uint64{}, pcMax: map[uint32]int64{}}
+	p := &pclnSpans{data: data, base: base, ptr: uint64(data[7]), order: binary.LittleEndian, programs: make(map[uint32]pcProgram)}
 	version := func(m uint32) int {
 		switch m {
 		case 0xfffffffb:
@@ -89,7 +96,9 @@ func newPclnSpans(data []byte, base uint64) (*pclnSpans, error) {
 	if p.count > uint64(len(data))/p.field/2 {
 		return nil, errors.New("pclntab function count exceeds file")
 	}
-	if _, err := p.slice(ftab, (p.count*2+1)*p.field); err != nil {
+	// The file-length bound above makes the product safe. Validate the
+	// virtual address of the entire table, including its final sentinel.
+	if _, err := p.span(ftab, (p.count*2+1)*p.field); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -116,8 +125,8 @@ func (p *pclnSpans) pcSize(off uint32) (uint64, error) {
 	if off == 0 {
 		return 0, nil
 	}
-	if size, ok := p.pcSizes[off]; ok {
-		return size, nil
+	if program, ok := p.programs[off]; ok {
+		return program.size, nil
 	}
 	start := p.pcs + uint64(off)
 	_, err := p.slice(start, 0)
@@ -142,8 +151,7 @@ func (p *pclnSpans) pcSize(off uint32) (uint64, error) {
 		position += uint64(n)
 		if value == 0 && !first {
 			size := position - start
-			p.pcSizes[off] = size
-			p.pcMax[off] = maximum
+			p.programs[off] = pcProgram{size: size, maximum: maximum}
 			return size, nil
 		}
 		current += int64(value>>1) ^ -int64(value&1)
@@ -161,8 +169,7 @@ func (p *pclnSpans) pcSize(off uint32) (uint64, error) {
 	return 0, errors.New("unterminated PC table")
 }
 
-func (p *pclnSpans) function(i uint64) ([]entity.AddrPos, entity.PclnSymbolSize, error) {
-	var spans []entity.AddrPos
+func (p *pclnSpans) function(i uint64, spans []entity.AddrPos) ([]entity.AddrPos, entity.PclnSymbolSize, error) {
 	sizes := entity.NewEmptyPclnSymbolSize()
 	if i >= p.count {
 		return nil, sizes, errors.New("function index outside pclntab")
@@ -256,7 +263,12 @@ func (p *pclnSpans) function(i uint64) ([]entity.AddrPos, entity.PclnSymbolSize,
 		if err != nil {
 			return nil, sizes, err
 		}
-		sizes.PCData[fmt.Sprintf("pcdata-%d", index)] = int(size + 4)
+		keys := [...]string{"pcdata-0", "pcdata-1", "pcdata-2", "pcdata-3"}
+		if index < uint64(len(keys)) {
+			sizes.PCData[keys[index]] = int(size + 4)
+		} else {
+			sizes.PCData[fmt.Sprintf("pcdata-%d", index)] = int(size + 4)
+		}
 	}
 	if p.stackMap != nil {
 		for index := uint64(0); index < min(nfd, 2); index++ {
@@ -281,7 +293,7 @@ func (p *pclnSpans) function(i uint64) ([]entity.AddrPos, entity.PclnSymbolSize,
 			if index == 3 && npc > 2 {
 				offset := p.order.Uint32(p.data[off+headSize+2*4:])
 				if offset != 0 {
-					maximum = p.pcMax[offset]
+					maximum = p.programs[offset].maximum
 				}
 			}
 			ranges := p.funcData(index, value, p.base+cell, maximum)
@@ -291,6 +303,10 @@ func (p *pclnSpans) function(i uint64) ([]entity.AddrPos, entity.PclnSymbolSize,
 			spans = append(spans, ranges...)
 			if sizes.AuxData == nil {
 				sizes.AuxData = map[string]uint64{}
+			}
+			if len(ranges) == 1 {
+				sizes.AuxData[funcDataKind(index)] = ranges[0].Size
+				continue
 			}
 			var parts []entity.FileRange
 			for _, r := range ranges {
@@ -303,37 +319,73 @@ func (p *pclnSpans) function(i uint64) ([]entity.AddrPos, entity.PclnSymbolSize,
 }
 
 func (k *KnownInfo) loadExactPclnRanges() error {
-	table, err := k.Gore.PCLNTab()
-	if err != nil {
-		return err
-	}
-	if len(table.Funcs) == 0 {
+	// LoadPackages already decoded this table. Asking GoRE for it again
+	// rebuilds every gosym.Func, line index and function name.
+	entries := k.Deps.pclnEntries
+	if len(entries) == 0 {
 		return nil
 	}
-	p, err := newPclnSpans(table.Funcs[0].LineTable.Data, k.PClnTabAddr)
+	p, err := newPclnSpans(k.Deps.pclnData, k.PClnTabAddr)
 	if err != nil {
 		return err
 	}
-	if p.count != uint64(len(table.Funcs)) {
+	if p.count != uint64(len(entries)) {
 		return errors.New("pclntab function count mismatch")
 	}
 	md, err := k.Gore.Moduledata()
 	if err != nil {
 		return err
 	}
-	aux := &functionDataReader{p: p, read: k.Wrapper.ReadAddr, valid: k.Sects.IsData, limit: k.Size, base: md.GoFuncValue(), cache: map[functionDataKey][]entity.AddrPos{}}
+	workers := 1
+	// Older tables need GoRE's pointer resolver, which can seek on the
+	// underlying file. Newer tables only need relative offsets and ReadAt.
+	if p.version >= 118 {
+		workers = k.workers(4)
+	}
+	base := md.GoFuncValue()
+	newReader := func() *pclnSpans {
+		return k.pclnReader(*p, base, md.ResolvePointer)
+	}
+	// Most entries have just one owner. Store aliases separately so we
+	// don't need a slice allocation for every function.
+	owners := make(map[uint64]*entity.Function, len(entries))
+	aliases := make(map[uint64][]*entity.Function)
+	for _, fn := range slices.SortedFunc(k.Deps.Functions, compareFunctionAddress) {
+		if owners[fn.Addr] == nil {
+			owners[fn.Addr] = fn
+		} else {
+			aliases[fn.Addr] = append(aliases[fn.Addr], fn)
+		}
+	}
+	if err := decodePclnEntries(entries, owners, aliases, workers, newReader); err != nil {
+		return err
+	}
+	pkg := k.getOrCreateVirtualPackage("runtime/pclntab", entity.PackageTypeGenerated)
+	k.attributeGeneratedData(pkg, "pclntab:header", p.base, p.header)
+	ftab := p.funcs
+	if p.version == 12 {
+		ftab = p.header
+	}
+	k.attributeGeneratedData(pkg, "pclntab:ftab-sentinel", p.base+ftab+p.count*2*p.field, p.field)
+	return nil
+}
+
+// Each reader shares the immutable table bytes but owns all three caches.
+func (k *KnownInfo) pclnReader(table pclnSpans, base uint64, resolve func(uint64, uint64) uint64) *pclnSpans {
+	p := &table
+	p.programs = make(map[uint32]pcProgram)
+	aux := &functionDataReader{p: p, read: k.Wrapper.ReadAddr, valid: k.Sects.IsData, limit: k.Size, base: base, cache: map[functionDataKey][]entity.AddrPos{}}
 	p.funcData = aux.ranges
 	mapSizes := map[uint64]uint64{}
 	p.stackMap = func(value, cell uint64) (entity.AddrPos, bool) {
 		var addr uint64
 		if p.version >= 118 {
-			base := md.GoFuncValue()
 			if value == 0xffffffff || base == 0 || value > ^uint64(0)-base {
 				return entity.AddrPos{}, false
 			}
 			addr = base + value
 		} else {
-			addr = md.ResolvePointer(value, cell)
+			addr = resolve(value, cell)
 		}
 		if addr == 0 {
 			return entity.AddrPos{}, false
@@ -357,30 +409,104 @@ func (k *KnownInfo) loadExactPclnRanges() error {
 		mapSizes[addr] = size
 		return entity.AddrPos{Addr: addr, Size: size, Type: entity.AddrTypeData}, true
 	}
-	functions := make(map[uint64][]*entity.Function)
-	for fn := range k.Deps.Functions {
-		functions[fn.Addr] = append(functions[fn.Addr], fn)
+	return p
+}
+
+type pclnResult struct {
+	owner  *entity.Function
+	ranges []entity.AddrPos
+	sizes  entity.PclnSymbolSize
+	err    error
+}
+
+func (r *pclnResult) decode(p *pclnSpans, i int, owner *entity.Function) {
+	r.owner = owner
+	if owner != nil {
+		r.ranges, r.sizes, r.err = p.function(uint64(i), r.ranges[:0])
 	}
-	for i, raw := range table.Funcs {
-		owners := functions[raw.Entry]
-		if len(owners) == 0 {
-			continue
-		}
-		ranges, sizes, err := p.function(uint64(i))
-		if err != nil {
-			return fmt.Errorf("function %s metadata: %w", raw.Name, err)
-		}
-		for _, fn := range owners {
-			fn.PclnSize = sizes
-			fn.SetPclnRanges(append(fn.PclnRanges, ranges...))
+}
+
+func (r *pclnResult) apply(aliases map[uint64][]*entity.Function) error {
+	if r.owner == nil {
+		return nil
+	}
+	if r.err != nil {
+		return fmt.Errorf("function %s metadata: %w", r.owner.FullName, r.err)
+	}
+	// SetPclnRanges takes a private copy so the next batch can reuse ranges.
+	set := func(fn *entity.Function) {
+		fn.PclnSize = r.sizes
+		if len(fn.PclnRanges) == 0 {
+			fn.SetPclnRanges(r.ranges)
+		} else {
+			fn.SetPclnRanges(append(fn.PclnRanges, r.ranges...))
 		}
 	}
-	pkg := k.getOrCreateVirtualPackage("runtime/pclntab", entity.PackageTypeGenerated)
-	k.attributeGeneratedData(pkg, "pclntab:header", p.base, p.header)
-	ftab := p.funcs
-	if p.version == 12 {
-		ftab = p.header
+	set(r.owner)
+	for _, fn := range aliases[r.owner.Addr] {
+		set(fn)
 	}
-	k.attributeGeneratedData(pkg, "pclntab:ftab-sentinel", p.base+ftab+p.count*2*p.field, p.field)
+	return nil
+}
+
+const pclnBatchSize = 128
+
+func decodePclnEntries(entries []uint64, owners map[uint64]*entity.Function, aliases map[uint64][]*entity.Function, limit int, newReader func() *pclnSpans) error {
+	// Amortize private caches and scheduling over at least four batches.
+	workers := min(limit, max(1, len(entries)/(4*pclnBatchSize)))
+	if workers == 1 {
+		p := newReader()
+		var row pclnResult
+		for i, entry := range entries {
+			row.decode(p, i, owners[entry])
+			if err := row.apply(aliases); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// At most one uncommitted batch per reader. Only the caller writes
+	// functions, in table order, including repeated PCs and partial failures.
+	type batch struct {
+		wg     sync.WaitGroup
+		reader *pclnSpans
+		rows   [pclnBatchSize]pclnResult
+	}
+	slots := make([]batch, workers)
+	var stopped atomic.Bool
+	start := func(b *batch, first int) {
+		b.wg.Go(func() {
+			for j, entry := range entries[first:min(first+pclnBatchSize, len(entries))] {
+				if stopped.Load() {
+					return
+				}
+				b.rows[j].decode(b.reader, first+j, owners[entry])
+				if b.rows[j].err != nil {
+					return
+				}
+			}
+		})
+	}
+	for i := range slots {
+		slots[i].reader = newReader()
+		start(&slots[i], i*pclnBatchSize)
+	}
+	for first := 0; first < len(entries); first += pclnBatchSize {
+		b := &slots[first/pclnBatchSize%workers]
+		b.wg.Wait()
+		for j := range min(pclnBatchSize, len(entries)-first) {
+			if err := b.rows[j].apply(aliases); err != nil {
+				stopped.Store(true)
+				for i := range slots {
+					slots[i].wg.Wait()
+				}
+				return err
+			}
+		}
+		if next := first + workers*pclnBatchSize; next < len(entries) {
+			start(b, next)
+		}
+	}
 	return nil
 }

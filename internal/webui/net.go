@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/alecthomas/kong"
 
 	gsa "github.com/Zxilly/go-size-analyzer"
+	"github.com/Zxilly/go-size-analyzer/internal/constant"
 	"github.com/Zxilly/go-size-analyzer/internal/utils"
 )
 
@@ -20,8 +23,14 @@ const BaseURL = "https://github.com/Zxilly/go-size-analyzer/releases/download/ui
 	gsa.StaticVersion +
 	"/index.html"
 
+var (
+	maxTemplateSize int64 = 32 << 20
+	downloadURL           = BaseURL
+	templateClient        = &http.Client{Timeout: 30 * time.Second}
+)
+
 func GetTemplate() string {
-	tmpl, err := readTemplate()
+	tmpl, err := LoadTemplate()
 	if err != nil {
 		utils.FatalError(err)
 	}
@@ -48,7 +57,7 @@ func (UpdateCacheFlag) BeforeReset(app *kong.Kong, _ kong.Vars) error {
 
 func download() (string, error) {
 	slog.Info("Downloading template")
-	resp, err := http.Get(BaseURL)
+	resp, err := templateClient.Get(downloadURL)
 	if err != nil {
 		return "", err
 	}
@@ -61,12 +70,20 @@ func download() (string, error) {
 		return "", fmt.Errorf("failed to download template: %s", resp.Status)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTemplateSize+1))
 	if err != nil {
 		return "", err
 	}
 
-	return string(body), nil
+	if int64(len(body)) > maxTemplateSize {
+		return "", fmt.Errorf("downloaded template exceeds %d bytes", maxTemplateSize)
+	}
+
+	tmpl := string(body)
+	if strings.Count(tmpl, constant.ReplacedStr) != 1 {
+		return "", fmt.Errorf("invalid template downloaded from %s", downloadURL)
+	}
+	return tmpl, nil
 }
 
 func getCacheFilePath() (string, error) {
@@ -87,32 +104,22 @@ func getCacheFilePath() (string, error) {
 	return file, nil
 }
 
-func readTemplate() (string, error) {
+func LoadTemplate() (string, error) {
 	cacheFile, err := getCacheFilePath()
 	if err != nil {
 		return "", err
 	}
 
-	if _, err := os.Stat(cacheFile); os.IsNotExist(err) {
-		tmpl, err := updateCache(cacheFile)
-		if err != nil {
-			return "", err
+	data, err := os.ReadFile(cacheFile)
+	if err == nil {
+		if tmpl := string(data); strings.Count(tmpl, constant.ReplacedStr) == 1 {
+			return tmpl, nil
 		}
-		return tmpl, nil
-	}
-
-	tmplBytes, err := os.ReadFile(cacheFile)
-	if err != nil {
+	} else if !os.IsNotExist(err) {
 		slog.Error(fmt.Sprintf("failed to read cache file: %v", err))
-
-		// still try to download the template
-		tmpl, err := download()
-		if err != nil {
-			return "", err
-		}
-		return tmpl, nil
+		return download()
 	}
-	return string(tmplBytes), nil
+	return updateCache(cacheFile)
 }
 
 func updateCache(cacheFilePath string) (string, error) {
@@ -121,10 +128,25 @@ func updateCache(cacheFilePath string) (string, error) {
 		return "", err
 	}
 
-	err = os.WriteFile(cacheFilePath, []byte(tmpl), 0o600)
+	tmp, err := os.CreateTemp(filepath.Dir(cacheFilePath), ".webui-*")
 	if err != nil {
 		return "", err
 	}
-
+	path := tmp.Name()
+	defer func() { _ = os.Remove(path) }()
+	if _, err := tmp.WriteString(tmpl); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(path, cacheFilePath); err != nil {
+		return "", err
+	}
 	return tmpl, nil
 }

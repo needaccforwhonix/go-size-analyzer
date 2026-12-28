@@ -29,18 +29,24 @@ func (k *KnownInfo) attributeSymbolMetadata(ledger *entity.FileLedger, records [
 	}
 	_ = k.Deps.Trie.Walk(func(_ string, p *entity.Package) error {
 		for addr := range p.OwnAddressValues {
-			key := metadataTarget{addr.Addr, addr.Type}
-			owners, ok := wanted[key]
-			if !ok || addr.Size == 0 || addr.Role == "reference" {
+			if (addr.Size == 0 && addr.Boundary != "address") || addr.Role == "reference" {
 				continue
 			}
 			var name string
 			if addr.Symbol != nil {
 				name = addr.Symbol.Name
 			} else if addr.Function != nil && addr.Type == entity.AddrTypeText {
-				name = addr.Function.Name
+				name = addr.Function.FullName
+				if name == "" {
+					name = addr.Function.Name
+				}
 			} else {
 				// Per-function pclntab spans do not define native data symbols.
+				continue
+			}
+			key := metadataTarget{addr.Addr, addr.Type}
+			owners, ok := wanted[key]
+			if !ok {
 				continue
 			}
 			owner := metadataOwner{pkg: p.Name, name: name}
@@ -85,12 +91,14 @@ func (k *KnownInfo) attributeSymbolMetadata(ledger *entity.FileLedger, records [
 	return nil
 }
 
-func (k *KnownInfo) packageGroups() map[string][]string {
+func (k *KnownInfo) packageGroups() (map[string][]string, int) {
 	groups := make(map[string][]string)
+	claims := 0
 	var visit func(*entity.Package, []string)
 	visit = func(p *entity.Package, parents []string) {
 		ancestors := append(slices.Clone(parents), p.Name)
 		groups[p.Name] = ancestors
+		claims += p.AddressCountHint()
 		for _, sub := range p.SubPackages {
 			visit(sub, ancestors)
 		}
@@ -98,7 +106,7 @@ func (k *KnownInfo) packageGroups() map[string][]string {
 	for _, p := range k.Deps.TopPkgs {
 		visit(p, nil)
 	}
-	return groups
+	return groups, claims
 }
 
 // Package and section totals are projections of the same unique physical

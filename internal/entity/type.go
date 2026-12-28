@@ -16,12 +16,16 @@ const (
 )
 
 const (
-	AddrSourceGoPclntab    AddrSourceType = "pclntab"
-	AddrSourceSymbol       AddrSourceType = "symbol"
-	AddrSourceDisasm       AddrSourceType = "disasm"
-	AddrSourceDwarf        AddrSourceType = "dwarf"
-	AddrSourceTyp          AddrSourceType = "type"
-	AddrSourceStaticCopy   AddrSourceType = "static_copy"
-	AddrSourceStaticRead   AddrSourceType = "static_read"
-	AddrSourceStaticHeader AddrSourceType = "static_header"
+	AddrSourceGoPclntab       AddrSourceType = "pclntab"
+	AddrSourceSymbol          AddrSourceType = "symbol"
+	AddrSourceDisasm          AddrSourceType = "disasm"
+	AddrSourceDwarf           AddrSourceType = "dwarf"
+	AddrSourceTyp             AddrSourceType = "type"
+	AddrSourceJumpTable       AddrSourceType = "jump_table"
+	AddrSourceStaticArray     AddrSourceType = "static_array"
+	AddrSourceStaticCopy      AddrSourceType = "static_copy"
+	AddrSourceStaticRead      AddrSourceType = "static_read"
+	AddrSourceStaticHeader    AddrSourceType = "static_header"
+	AddrSourceStaticInterface AddrSourceType = "static_interface"
+	AddrSourceInline          AddrSourceType = "inline_reference"
 )

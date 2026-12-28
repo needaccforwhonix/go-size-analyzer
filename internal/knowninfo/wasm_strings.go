@@ -19,18 +19,34 @@ func (k *KnownInfo) AnalyzeWasmStrings() {
 	for fn := range k.Deps.Functions {
 		body, ok := w.FunctionInstructions(fn.Addr, k.VersionFlag.Meq125)
 		if !ok {
+			fn.MarkReferencesScanned(false)
 			continue
 		}
-		for _, p := range e.Resolve(disasm.ExtractWasm(body)) {
-			if e.ValidateReference(p) {
-				source := entity.AddrSourceDisasm
-				if p.Copy {
-					source = entity.AddrSourceStaticCopy
-				}
-				k.KnownAddr.InsertDisasm(p.Addr, p.Size, fn, source)
+		fn.MarkReferencesScanned(true)
+		for _, p := range e.Resolve(e.ExtractWasm(body)) {
+			if k.recordWasmReference(w, e, fn, p) {
 				count++
 			}
 		}
 	}
 	slog.Info("Wasm static data references analyzed", "candidates", count)
+}
+
+func (k *KnownInfo) recordWasmReference(w *wrapper.WasmWrapper, e *disasm.Extractor, fn *entity.Function, p disasm.PossibleStr) bool {
+	// Only exact loads can straddle sparse segments. Inferred strings
+	// and bulk copies need the stricter starting-byte check.
+	if !e.ValidateReference(p) && !(p.Read && w.FileDataOverlaps(p.Addr, p.Size)) {
+		return false
+	}
+	if p.Read || p.Copy {
+		k.RecordInterfaceLoad(p.Addr, p.Size, fn)
+	}
+	source := entity.AddrSourceDisasm
+	if p.Copy {
+		source = entity.AddrSourceStaticCopy
+	} else if p.Read {
+		source = entity.AddrSourceStaticRead
+	}
+	k.KnownAddr.InsertDisasm(p.Addr, p.Size, fn, source)
+	return true
 }

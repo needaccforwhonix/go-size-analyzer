@@ -131,6 +131,16 @@ $ gsa docker-compose-linux-x86_64
 
 ```
 
+#### Batch reports
+
+```sh
+gsa --batch-dir reports --jobs 2 --batch-memory-mib 4096 --compact bin-linux bin-macos bin-windows.exe
+```
+
+`--batch-dir` writes one report per binary, such as `reports/bin-linux.json`. Choose a different format with `-f`. Without this flag, two paths still select diff mode. Use distinct file names. The CLI stages every report before replacing existing files.
+
+The default is two files at once, sharing the available CPUs. The memory budget limits estimated concurrent work and defaults to the Go memory limit. A file larger than the budget runs alone and can exceed the estimate. Reduce `--jobs` to 1 to serialize large inputs.
+
 #### Diff Mode
 
 ```bash
@@ -236,6 +246,11 @@ Imports analysis options
 > [!CAUTION]
 >
 > The tool can work with stripped binaries, but it may lead to inaccurate results.
+
+For Mach-O binaries built with Go 1.28's `-ldflags=-splitdwarf`, keep
+`app.dSYM` next to `app`. The CLI uses the bundle automatically for analysis
+and diffs when its UUID and architecture match. Only the executable counts
+toward the reported file size. Use `--no-dwarf` to skip debug information.
 
 ## TODO
 

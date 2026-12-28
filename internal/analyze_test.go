@@ -2,8 +2,13 @@ package internal
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	goversion "go/version"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/ZxillyFork/gore"
@@ -13,7 +18,6 @@ import (
 	"github.com/Zxilly/go-size-analyzer/internal/utils"
 
 	"github.com/Zxilly/go-size-analyzer/internal/entity"
-	"github.com/Zxilly/go-size-analyzer/internal/knowninfo"
 	analysisresult "github.com/Zxilly/go-size-analyzer/internal/result"
 )
 
@@ -84,6 +88,88 @@ func TestAnalyzeWASM(t *testing.T) {
 	for _, section := range result.Sections {
 		require.Falsef(t, section.OnlyInMemory, "section %s should be file-backed in wasm output", section.Name)
 	}
+}
+
+func TestAnalyzeMachOSplitDWARF(t *testing.T) {
+	if runtime.GOOS == "js" || goversion.Compare(runtime.Version(), "go1.28") < 0 {
+		t.Skip("requires a Go 1.28+ host compiler")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main")
+	src := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(src, []byte("package main\nfunc main(){println(42)}"), 0o600))
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-splitdwarf", "-o", path, src)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	f, err := utils.OpenBinary(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, f.Close()) })
+	size := uint64(f.Len())
+	opts := Options{CoverageDetails: true, SkipDisasm: true}
+	r, err := Analyze(path, f, size, opts)
+	require.NoError(t, err)
+	require.Contains(t, r.Analyzers, entity.AnalyzerDwarf)
+	require.Equal(t, size, r.Size)
+	assertFileCoverage(t, r)
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	upload, err := Analyze(path, bytes.NewReader(data), size, opts)
+	require.NoError(t, err)
+	require.NotContains(t, upload.Analyzers, entity.AnalyzerDwarf)
+	skipped, err := Analyze(path, f, size, Options{SkipDwarf: true, SkipDisasm: true})
+	require.NoError(t, err)
+	require.NotContains(t, skipped.Analyzers, entity.AnalyzerDwarf)
+
+	require.NoError(t, os.Rename(path+".dSYM", path+".saved"))
+	missing, err := Analyze(path, f, size, opts)
+	require.NoError(t, err)
+	require.NotContains(t, missing.Analyzers, entity.AnalyzerDwarf)
+	require.Len(t, missing.Sections, len(r.Sections))
+	for i, section := range r.Sections {
+		require.Equal(t, missing.Sections[i].Name, section.Name)
+		require.Equal(t, missing.Sections[i].Offset, section.Offset)
+		require.Equal(t, missing.Sections[i].FileSize, section.FileSize)
+	}
+	assertFileCoverage(t, missing)
+}
+
+func TestAnalyzeWASM32(t *testing.T) {
+	if runtime.GOOS == "js" || goversion.Compare(runtime.Version(), "go1.28") < 0 {
+		t.Skip("requires a Go 1.28+ host compiler")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.wasm")
+	src := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(src, []byte(`package main
+func main() { println("wasm32") }
+`), 0o600))
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags=-s -w -T 0xe0001240", "-o", path, src)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm32", "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	r, err := Analyze(path, bytes.NewReader(data), uint64(len(data)), Options{CoverageDetails: true})
+	require.NoError(t, err)
+	assertFileCoverage(t, r)
+	require.Contains(t, r.Analyzers, entity.AnalyzerTyp)
+	require.Contains(t, r.Analyzers, entity.AnalyzerPclntabMeta)
+	require.Contains(t, r.Analyzers, entity.AnalyzerDisasm)
+	require.NotNil(t, r.Packages["main"])
+	for fn := range r.Packages["main"].Functions {
+		if fn.FullName == "main.main" {
+			require.True(t, fn.Wasm)
+			require.GreaterOrEqual(t, fn.Addr, uint64(0xe0001240))
+			require.Positive(t, fn.CodeSize)
+			require.NotEmpty(t, fn.PclnRanges)
+			return
+		}
+	}
+	t.Fatal("missing main.main")
 }
 
 func BenchmarkAnalyzeWasm(b *testing.B) {
@@ -162,9 +248,22 @@ func TestAnalyzeWASMPclntabRangesAreBounded(t *testing.T) {
 	require.Greater(t, count, 100)
 }
 
-func TestAnalyzeWasmRejectsUnexpectedWrapper(t *testing.T) {
-	_, _, err := analyzeWasm(&knowninfo.KnownInfo{}, Options{})
-	require.EqualError(t, err, "expected WebAssembly wrapper, got <nil>")
+func TestMetadataPassOutcome(t *testing.T) {
+	var p pipeline
+	err := p.metadata(entity.AnalyzerTyp, func() error {
+		return fmt.Errorf("type analysis: %w", gore.ErrNoGoVersionFound)
+	})
+	require.NoError(t, err)
+	require.Empty(t, p.analyzers)
+
+	err = p.metadata(entity.AnalyzerPclntabMeta, func() error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, []entity.Analyzer{entity.AnalyzerPclntabMeta}, p.analyzers)
+
+	failed := errors.New("malformed metadata")
+	err = p.metadata(entity.AnalyzerTyp, func() error { return failed })
+	require.ErrorIs(t, err, failed)
+	require.Equal(t, []entity.Analyzer{entity.AnalyzerPclntabMeta}, p.analyzers)
 }
 
 func countSymbols(pkgs entity.PackageMap) int {

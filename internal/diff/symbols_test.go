@@ -8,7 +8,62 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/Zxilly/go-size-analyzer/internal/entity"
+	"github.com/Zxilly/go-size-analyzer/internal/result"
 )
+
+func TestAddressOnlySymbolsDoNotHideSizedChanges(t *testing.T) {
+	for _, mode := range []string{"fromResult", "json", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			report := func(size uint64) *commonResult {
+				p := entity.NewPackage()
+				p.Name = "p"
+				placeholder := &entity.Symbol{Name: "value", Type: "data", Addr: 200, Boundary: "address"}
+				if mode == "legacy" {
+					placeholder.Addr, placeholder.Boundary = 100, ""
+				}
+				// Simulate a report produced before AddSymbol resolved placeholders.
+				p.Symbols = []*entity.Symbol{placeholder, entity.NewSymbol("value", 100, size, "data")}
+				if size == 16 {
+					p.Symbols[0], p.Symbols[1] = p.Symbols[1], p.Symbols[0]
+				}
+				r := &result.Result{Packages: entity.PackageMap{"p": p}}
+				if mode == "fromResult" {
+					return fromResult(r)
+				}
+				raw, err := json.Marshal(r)
+				require.NoError(t, err)
+				if mode == "legacy" {
+					require.NotContains(t, string(raw), `"boundary"`)
+				} else {
+					require.Contains(t, string(raw), `"boundary":"address"`)
+				}
+				var decoded commonResult
+				require.NoError(t, json.Unmarshal(raw, &decoded))
+				return &decoded
+			}
+			d := newDiffResult(report(16), report(8))
+			require.NotContains(t, diagnosticCodes(d.Diagnostics), "symbol_identity_collision")
+			require.Len(t, d.Symbols, 1)
+			require.Equal(t, &byteChange{From: 8, To: 16, Delta: 8}, d.Symbols[0].Size)
+		})
+	}
+}
+
+func TestSymbolPlaceholderFilteringPreservesAmbiguity(t *testing.T) {
+	s := sizedSymbol("x", 100, 8)
+	placeholder := commonSymbol{Name: "x", Type: "data", Boundary: "address"}
+	key := symbolKey{"x", "data"}
+	require.Equal(t, []commonSymbol{placeholder}, indexSymbols([]commonSymbol{placeholder})[key])
+	require.Equal(t, []commonSymbol{s}, indexSymbols([]commonSymbol{placeholder, s})[key])
+	declared := sizedSymbol("x", 100, 0)
+	declared.Boundary = "declared"
+	for _, conflict := range []commonSymbol{declared, sizedSymbol("x", 200, 0), sizedSymbol("x", 100, 16), {Name: "x", Type: "data", Size: u64(0)}} {
+		d := newDiffResult(symbolReport(s, placeholder, conflict), symbolReport(s))
+		require.Contains(t, diagnosticCodes(d.Diagnostics), "symbol_identity_collision")
+	}
+}
 
 func symbolReport(symbols ...commonSymbol) *commonResult {
 	if symbols == nil {
@@ -23,6 +78,56 @@ func symbolReport(symbols ...commonSymbol) *commonResult {
 
 func sizedSymbol(name string, addr, size uint64) commonSymbol {
 	return commonSymbol{Name: name, Type: "data", Addr: u64(addr), Size: u64(size)}
+}
+
+func TestSymbolMeasuredZeroPrecedesAddressPlaceholder(t *testing.T) {
+	address, zero, grown := sizedSymbol("x", 100, 0), sizedSymbol("x", 100, 0), sizedSymbol("x", 100, 16)
+	address.Boundary, zero.Boundary, grown.Boundary = "address", "declared", "declared"
+	for name, old := range map[string]*commonResult{
+		"address first":  symbolReport(address, zero),
+		"declared first": symbolReport(zero, address),
+	} {
+		t.Run(name, func(t *testing.T) {
+			changes, notes := processSymbols(symbolReport(grown), old)
+			require.NotContains(t, diagnosticCodes(notes), "symbol_metric_unavailable")
+			require.NotContains(t, diagnosticCodes(notes), "symbol_identity_collision")
+			require.Len(t, changes, 1)
+			require.Equal(t, changeTypeChange, changes[0].ChangeType)
+			require.Equal(t, &byteChange{From: 0, To: 16, Delta: 16}, changes[0].Size)
+		})
+	}
+	address.Addr = u64(200)
+	changes, notes := processSymbols(symbolReport(grown), symbolReport(address, zero))
+	require.Empty(t, changes)
+	require.Contains(t, diagnosticCodes(notes), "symbol_identity_collision")
+}
+
+func TestStandaloneAddressOnlySymbol(t *testing.T) {
+	address, declared := sizedSymbol("x", 100, 0), sizedSymbol("x", 100, 16)
+	address.Boundary, declared.Boundary = "address", "declared"
+	unknown, known, empty := symbolReport(address), symbolReport(declared), symbolReport()
+	for _, tc := range []struct {
+		name      string
+		old, next *commonResult
+		status    changeType
+	}{
+		{"to declared", unknown, known, changeTypeChange},
+		{"from declared", known, unknown, changeTypeChange},
+		{"added", empty, unknown, changeTypeAdd},
+		{"removed", unknown, empty, changeTypeRemove},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changes, notes := processSymbols(tc.next, tc.old)
+			require.Contains(t, diagnosticCodes(notes), "symbol_metric_unavailable")
+			if tc.status == changeTypeChange {
+				require.Empty(t, changes)
+				return
+			}
+			require.Len(t, changes, 1)
+			require.Equal(t, tc.status, changes[0].ChangeType)
+			require.Nil(t, changes[0].Size)
+		})
+	}
 }
 
 func TestSymbolChangesSurviveEqualPackageSize(t *testing.T) {

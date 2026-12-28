@@ -12,15 +12,21 @@ type barrierCalls map[uint64]bool
 // SetWriteBarrierCalls receives addresses resolved from runtime's pclntab.
 // LoweredWB preserves program registers and writes only the GC buffer.
 func (e *Extractor) SetWriteBarrierCalls(addresses []uint64) {
+	e.SetNativeCalls(addresses, 0, 0, nil)
+}
+
+// SetNativeCalls configures direct runtime calls before starting workers.
+func (e *Extractor) SetNativeCalls(addresses []uint64, equal, move uint64, dict map[uint64]uint8) {
+	mem := nativeCalls{equal: equal, move: move, dict: dict}
 	calls := make(barrierCalls, len(addresses))
 	for _, addr := range addresses {
 		calls[addr] = true
 	}
 	switch e.goarch {
 	case "amd64":
-		e.extractor = func(code []byte, pc uint64) []PossibleStr { return extractAmd64WithBarriers(code, pc, calls) }
+		e.extractor = func(code []byte, pc uint64) []PossibleStr { return extractAmd64WithCalls(code, pc, calls, mem) }
 	case "arm64":
-		e.extractor = func(code []byte, pc uint64) []PossibleStr { return extractArm64WithBarriers(code, pc, calls) }
+		e.extractor = func(code []byte, pc uint64) []PossibleStr { return extractArm64WithCalls(code, pc, calls, mem) }
 	default:
 	}
 }
@@ -34,10 +40,10 @@ func (s *wordTracker) beginBarrier() {
 	}
 }
 
-func (s *wordTracker) endBarrier(scratch int) {
+func (s *wordTracker) endBarrier(scratch uint32) {
 	s.regs = [32]trackedWord{}
 	for i := range s.stores {
-		if s.stores[i].base == scratch {
+		if scratch&(1<<s.stores[i].base) != 0 {
 			s.stores[i].word = trackedWord{}
 		} else {
 			s.stores[i].word.age = s.clock
@@ -50,9 +56,9 @@ func x86BarrierBlock(code []byte, pc uint64, calls barrierCalls) bool {
 		return false
 	}
 	found := false
+	var inst x86asm.Inst
 	for len(code) > 0 {
-		inst, err := x86asm.Decode(code, 64)
-		if err != nil || inst.Len == 0 {
+		if !decodeX86(&inst, code) {
 			return false
 		}
 		switch inst.Op {

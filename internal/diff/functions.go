@@ -32,10 +32,37 @@ type diffFunction struct {
 	ReferencedBytes *byteChange `json:"referenced_bytes,omitempty"`
 }
 
-type functionInventory struct {
-	functions []commonFunction
-	complete  bool
+type packageInventory[T any] struct {
+	items    []T
+	complete bool
 }
+
+func collectPackageInventories[T any](r *commonResult, extract func(commonPackage) ([]T, bool)) (map[string]packageInventory[T], bool) {
+	out := map[string]packageInventory[T]{}
+	complete := r.Packages != nil
+	var visit func(map[string]commonPackage)
+	visit = func(packages map[string]commonPackage) {
+		for key, pkg := range packages {
+			name := pkg.Name
+			if name == "" {
+				name = key
+			}
+			items, ok := extract(pkg)
+			item := packageInventory[T]{items: items, complete: ok && pkg.SubPackages != nil}
+			if previous, exists := out[name]; exists {
+				item.items = append(item.items, previous.items...)
+				item.complete = false
+			}
+			out[name] = item
+			complete = complete && item.complete
+			visit(pkg.SubPackages)
+		}
+	}
+	visit(r.Packages)
+	return out, complete
+}
+
+type functionInventory = packageInventory[commonFunction]
 
 type functionKey struct {
 	full     bool
@@ -65,55 +92,37 @@ func legacyKey(f commonFunction) functionKey {
 	return functionKey{typ: functionType(f), name: f.Name, receiver: f.Receiver}
 }
 
-func displayFunction(f commonFunction) string {
-	if f.FullName != "" {
-		return f.FullName
+func (key functionKey) identity() string {
+	if key.receiver != "" {
+		return key.receiver + "." + key.name
 	}
-	if f.Receiver != "" {
-		return f.Receiver + "." + f.Name
-	}
-	return f.Name
+	return key.name
 }
 
 // Missing files/functions in compact and legacy JSON are unknown, not empty.
 // An absent package implies absent functions only if the other report includes
 // a complete function inventory throughout its package tree.
 func inventories(r *commonResult) (map[string]functionInventory, bool) {
-	out := map[string]functionInventory{}
-	complete := r.Packages != nil
-	var visit func(map[string]commonPackage)
-	visit = func(packages map[string]commonPackage) {
-		for key, p := range packages {
-			name := p.Name
-			if name == "" {
-				name = key
+	return collectPackageInventories(r, func(p commonPackage) ([]commonFunction, bool) {
+		if p.Files == nil {
+			return nil, false
+		}
+		var functions []commonFunction
+		ok := true
+		for _, f := range *p.Files {
+			if f.Functions == nil {
+				ok = false
+				continue
 			}
-			item := functionInventory{complete: p.Files != nil && p.SubPackages != nil}
-			if p.Files != nil {
-				for _, f := range *p.Files {
-					if f.Functions == nil {
-						item.complete = false
-						continue
-					}
-					item.functions = append(item.functions, (*f.Functions)...)
-					for _, fn := range *f.Functions {
-						if fn.Name == "" && fn.FullName == "" {
-							item.complete = false
-						}
-					}
+			functions = append(functions, (*f.Functions)...)
+			for _, fn := range *f.Functions {
+				if fn.Name == "" && fn.FullName == "" {
+					ok = false
 				}
 			}
-			if previous, exists := out[name]; exists {
-				item.functions = append(item.functions, previous.functions...)
-				item.complete = false
-			}
-			out[name] = item
-			complete = complete && item.complete
-			visit(p.SubPackages)
 		}
-	}
-	visit(r.Packages)
-	return out, complete
+		return functions, ok
+	})
 }
 
 func metricChange(old, next *uint64, oldAbsent, newAbsent bool) *byteChange {
@@ -246,7 +255,7 @@ func functionImpact(f diffFunction) uint64 {
 func comparePackageFunctions(pkg string, old, next functionInventory, missing map[string]bool) ([]diffFunction, []diagnostic) {
 	var changes []diffFunction
 	var notes []diagnostic
-	oldUsed, newUsed := make([]bool, len(old.functions)), make([]bool, len(next.functions))
+	oldUsed, newUsed := make([]bool, len(old.items)), make([]bool, len(next.items))
 	oldKeys, newKeys := map[functionKey][]int{}, map[functionKey][]int{}
 	index := func(functions []commonFunction, keys map[functionKey][]int, used []bool) {
 		for i, f := range functions {
@@ -258,8 +267,8 @@ func comparePackageFunctions(pkg string, old, next functionInventory, missing ma
 			keys[key] = append(keys[key], i)
 		}
 	}
-	index(old.functions, oldKeys, oldUsed)
-	index(next.functions, newKeys, newUsed)
+	index(old.items, oldKeys, oldUsed)
+	index(next.items, newKeys, newUsed)
 	allKeys := map[functionKey]bool{}
 	for k := range oldKeys {
 		allKeys[k] = true
@@ -268,19 +277,19 @@ func comparePackageFunctions(pkg string, old, next functionInventory, missing ma
 		allKeys[k] = true
 	}
 	// Mark ambiguous identities on both sides before matching any other keys.
-	ambiguousLegacy := map[functionKey]bool{}
+	oldCollided, newCollided := map[functionKey]bool{}, map[functionKey]bool{}
 	for key := range allKeys {
 		if len(oldKeys[key]) <= 1 && len(newKeys[key]) <= 1 {
 			continue
 		}
-		notes = append(notes, diagnostic{Code: "function_identity_collision", Package: pkg, Identity: key.name, Message: fmt.Sprintf("Function identity has %d old and %d new candidates; ambiguous entries were not compared.", len(oldKeys[key]), len(newKeys[key]))})
+		notes = append(notes, diagnostic{Code: "function_identity_collision", Package: pkg, Identity: key.identity(), Message: fmt.Sprintf("Function identity has %d old and %d new candidates; ambiguous entries were not compared.", len(oldKeys[key]), len(newKeys[key]))})
 		for _, i := range oldKeys[key] {
 			oldUsed[i] = true
-			ambiguousLegacy[legacyKey(old.functions[i])] = true
+			oldCollided[legacyKey(old.items[i])] = true
 		}
 		for _, i := range newKeys[key] {
 			newUsed[i] = true
-			ambiguousLegacy[legacyKey(next.functions[i])] = true
+			newCollided[legacyKey(next.items[i])] = true
 		}
 	}
 	add := func(o, n *commonFunction) {
@@ -306,33 +315,41 @@ func comparePackageFunctions(pkg string, old, next functionInventory, missing ma
 			continue
 		}
 		oldUsed[i], newUsed[j] = true, true
-		add(&old.functions[i], &next.functions[j])
+		add(&old.items[i], &next.items[j])
 	}
-	// Protect exact, unambiguous identities before suppressing remaining legacy
-	// candidates. A collided generic instance must not hide another full name.
-	for i, f := range old.functions {
-		if !oldUsed[i] && ambiguousLegacy[legacyKey(f)] {
-			oldUsed[i] = true
+	// An unmatched legacy entry could refer to a collided full name or to
+	// any other unmatched instance on the opposite side. Resolve both sides
+	// before suppressing candidates so the order cannot affect the result.
+	legacyAmbiguity := func(keys map[functionKey][]int, used []bool, oppositeCollided map[functionKey]bool) map[functionKey]bool {
+		ambiguous := map[functionKey]bool{}
+		for key, indices := range keys {
+			if !key.full && (len(indices) > 1 || !used[indices[0]] && oppositeCollided[key]) {
+				ambiguous[key] = true
+			}
 		}
+		return ambiguous
 	}
-	for i, f := range next.functions {
-		if !newUsed[i] && ambiguousLegacy[legacyKey(f)] {
-			newUsed[i] = true
-		}
-	}
+	oldLegacyAmbiguous := legacyAmbiguity(oldKeys, oldUsed, newCollided)
+	newLegacyAmbiguous := legacyAmbiguity(newKeys, newUsed, oldCollided)
 	// A report schema upgrade may add full_name. Fall back only when at least
 	// one side lacks it, and the legacy identity has exactly one candidate.
-	legacyOld, legacyNew := map[functionKey][]int{}, map[functionKey][]int{}
-	for i, f := range old.functions {
-		if !oldUsed[i] {
-			legacyOld[legacyKey(f)] = append(legacyOld[legacyKey(f)], i)
+	indexLegacy := func(items []commonFunction, used []bool, oppositeCollided, oppositeAmbiguous map[functionKey]bool) map[functionKey][]int {
+		remaining := map[functionKey][]int{}
+		for i, f := range items {
+			if used[i] {
+				continue
+			}
+			key := legacyKey(f)
+			if f.FullName == "" && oppositeCollided[key] || f.FullName != "" && oppositeAmbiguous[key] {
+				used[i] = true
+				continue
+			}
+			remaining[key] = append(remaining[key], i)
 		}
+		return remaining
 	}
-	for j, f := range next.functions {
-		if !newUsed[j] {
-			legacyNew[legacyKey(f)] = append(legacyNew[legacyKey(f)], j)
-		}
-	}
+	legacyOld := indexLegacy(old.items, oldUsed, newCollided, newLegacyAmbiguous)
+	legacyNew := indexLegacy(next.items, newUsed, oldCollided, oldLegacyAmbiguous)
 	for key, is := range legacyOld {
 		js := legacyNew[key]
 		if len(js) == 0 {
@@ -340,16 +357,16 @@ func comparePackageFunctions(pkg string, old, next functionInventory, missing ma
 		}
 		needsFallback := false
 		for _, i := range is {
-			needsFallback = needsFallback || old.functions[i].FullName == ""
+			needsFallback = needsFallback || old.items[i].FullName == ""
 		}
 		for _, j := range js {
-			needsFallback = needsFallback || next.functions[j].FullName == ""
+			needsFallback = needsFallback || next.items[j].FullName == ""
 		}
 		if !needsFallback {
 			continue
 		}
 		if len(is) != 1 || len(js) != 1 {
-			notes = append(notes, diagnostic{Code: "function_identity_collision", Package: pkg, Identity: key.name, Message: "Legacy function identity has multiple candidates; schema-upgrade matching is ambiguous and was skipped."})
+			notes = append(notes, diagnostic{Code: "function_identity_collision", Package: pkg, Identity: key.identity(), Message: "Legacy function identity has multiple candidates; schema-upgrade matching is ambiguous and was skipped."})
 			for _, i := range is {
 				oldUsed[i] = true
 			}
@@ -360,17 +377,17 @@ func comparePackageFunctions(pkg string, old, next functionInventory, missing ma
 		}
 		i, j := is[0], js[0]
 		oldUsed[i], newUsed[j] = true, true
-		add(&old.functions[i], &next.functions[j])
+		add(&old.items[i], &next.items[j])
 	}
 	if old.complete && next.complete {
-		for i := range old.functions {
+		for i := range old.items {
 			if !oldUsed[i] {
-				add(&old.functions[i], nil)
+				add(&old.items[i], nil)
 			}
 		}
-		for j := range next.functions {
+		for j := range next.items {
 			if !newUsed[j] {
-				add(nil, &next.functions[j])
+				add(nil, &next.items[j])
 			}
 		}
 	}

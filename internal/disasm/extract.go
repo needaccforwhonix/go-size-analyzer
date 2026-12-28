@@ -3,8 +3,18 @@ package disasm
 import "golang.org/x/arch/x86/x86asm"
 
 var (
-	extractFuncs = map[string]extractorFunc{"amd64": extractAmd64, "arm64": extractArm64}
-	amd64ABI     = [...]int{0, 3, 1, 7, 6, 8, 9, 10, 11}
+	extractFuncs  = map[string]extractorFunc{"amd64": extractAmd64, "arm64": extractArm64}
+	amd64ABI      = [...]int{0, 3, 1, 7, 6, 8, 9, 10, 11}
+	amd64Position = func() [16]int {
+		var positions [16]int
+		for i := range positions {
+			positions[i] = -1
+		}
+		for i, reg := range amd64ABI {
+			positions[reg] = i
+		}
+		return positions
+	}()
 )
 
 func x86Register(arg x86asm.Arg) int {
@@ -30,33 +40,40 @@ func ripAddress(mem x86asm.Mem, pc uint64, n int) (uint64, bool) {
 }
 
 func extractAmd64(code []byte, pc uint64) []PossibleStr {
-	return extractAmd64WithBarriers(code, pc, nil)
+	return extractAmd64WithCalls(code, pc, nil, nativeCalls{})
 }
 
-func extractAmd64WithBarriers(code []byte, pc uint64, calls barrierCalls) []PossibleStr {
+func extractAmd64WithCalls(code []byte, pc uint64, calls barrierCalls, mem nativeCalls) []PossibleStr {
 	s := newWordTracker()
 	var barrierEnd uint64
+	var inst x86asm.Inst
 	for len(code) > 0 {
 		s.clock++
 		if pc == barrierEnd {
-			s.endBarrier(11)
+			s.endBarrier(1 << 11)
 			barrierEnd = 0
 		}
-		inst, err := x86asm.Decode(code, 64)
-		if err != nil || inst.Len == 0 || inst.Op == 0 {
+		if !decodeX86(&inst, code) {
 			s.reset()
 			code = code[1:]
 			pc++
 			continue
 		}
 		dst := x86Register(inst.Args[0])
-		captureX86Load(&s, inst, pc)
+		captureX86Load(&s, &inst, pc)
 		w := trackedWord{}
 		switch inst.Op {
 		case x86asm.NOP, x86asm.CMP, x86asm.TEST:
-		case x86asm.CALL:
+		case x86asm.CALL, x86asm.JMP:
 			rel, ok := inst.Args[0].(x86asm.Rel)
-			if barrierEnd > pc && ok && calls[pc+uint64(inst.Len)+uint64(rel)] {
+			target := pc + uint64(inst.Len) + uint64(rel)
+			if ok {
+				s.dictionaryOperand(amd64ABI[:], target, mem)
+			}
+			if inst.Op == x86asm.CALL && ok && target != 0 && (target == mem.equal || target == mem.move) {
+				s.memoryOperands(amd64ABI[:], target == mem.move)
+			}
+			if inst.Op == x86asm.CALL && barrierEnd > pc && ok && calls[target] {
 				s.regs = [32]trackedWord{}
 			} else {
 				s.reset()
@@ -70,6 +87,9 @@ func extractAmd64WithBarriers(code []byte, pc uint64, calls barrierCalls) []Poss
 				s.reset()
 			}
 		case x86asm.MOVUPS, x86asm.MOVUPD, x86asm.MOVDQU, x86asm.MOVDQA, x86asm.MOVAPS:
+			if _, store := inst.Args[0].(x86asm.Mem); store {
+				s.stores = [16]memoryWord{}
+			}
 			// Static aggregate copies can carry an entire string header in XMM.
 			if mem, ok := inst.Args[1].(x86asm.Mem); ok && mem.Index == 0 && mem.Segment == 0 {
 				addr, known := ripAddress(mem, pc, inst.Len)
@@ -83,13 +103,15 @@ func extractAmd64WithBarriers(code []byte, pc uint64, calls barrierCalls) []Poss
 				}
 			}
 		case x86asm.LEA:
-			if mem, ok := inst.Args[1].(x86asm.Mem); ok {
+			if mem, ok := inst.Args[1].(x86asm.Mem); ok && inst.DataSize == 64 {
 				if addr, ok := ripAddress(mem, pc, inst.Len); ok {
 					w = trackedWord{kind: wordAddress, value: addr}
 				}
 			}
 			s.set(dst, w)
-			s.registers(amd64ABI[:])
+			if dst >= 0 && w.kind != wordUnknown {
+				s.registerPairs(amd64ABI[:], amd64Position[dst])
+			}
 		case x86asm.MOV:
 			switch src := inst.Args[1].(type) {
 			case x86asm.Imm:
@@ -104,17 +126,24 @@ func extractAmd64WithBarriers(code []byte, pc uint64, calls barrierCalls) []Poss
 			}
 			if dst >= 0 {
 				if inst.DataSize == 32 {
-					if w.kind == wordLoad {
+					if w.kind != wordConstant {
 						w = trackedWord{}
 					} else {
 						w.value = uint64(uint32(w.value))
 					}
 				}
 				s.set(dst, w)
-				s.registers(amd64ABI[:])
-			} else if mem, ok := inst.Args[0].(x86asm.Mem); ok && inst.DataSize == 64 && mem.Index == 0 {
-				if barrierEnd <= pc || mem.Base != x86asm.R11 {
-					s.store(x86Register(mem.Base), mem.Disp, w)
+				if w.kind != wordUnknown {
+					s.registerPairs(amd64ABI[:], amd64Position[dst])
+				}
+			} else if mem, ok := inst.Args[0].(x86asm.Mem); ok {
+				base := x86Register(mem.Base)
+				if inst.MemBytes <= 0 || mem.Index != 0 || mem.Segment != 0 || base < 0 {
+					s.stores = [16]memoryWord{}
+				} else if inst.MemBytes != 8 {
+					s.clobber(base, mem.Disp, int64(inst.MemBytes))
+				} else if barrierEnd <= pc || mem.Base != x86asm.R11 {
+					s.store(base, mem.Disp, w)
 				}
 			} else if _, ok := inst.Args[0].(x86asm.Reg); ok {
 				s.reset()
@@ -138,7 +167,7 @@ func extractAmd64WithBarriers(code []byte, pc uint64, calls barrierCalls) []Poss
 
 // A fixed-width load proves access to exactly MemBytes at this address.
 // Unknown indices, segment bases and address-only LEA are not data reads.
-func captureX86Load(s *wordTracker, inst x86asm.Inst, pc uint64) {
+func captureX86Load(s *wordTracker, inst *x86asm.Inst, pc uint64) {
 	switch inst.Op {
 	case x86asm.MOV, x86asm.MOVZX, x86asm.MOVSX, x86asm.MOVSXD,
 		x86asm.MOVSS, x86asm.MOVSD_XMM, x86asm.MOVUPS, x86asm.MOVUPD,
